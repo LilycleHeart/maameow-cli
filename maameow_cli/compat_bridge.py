@@ -94,13 +94,14 @@ def save_copilot_file_for_app(package_name: str, file_name: str, content: str) -
     return target_path
 
 
-def read_asst_diagnostics(package_name: str, lines: int = 200) -> dict[str, Any]:
+def read_asst_diagnostics(package_name: str, lines: int = 800) -> dict[str, Any]:
     """从 MAA-Meow 的 asst.log 提取最近一次任务链的结构化诊断摘要。"""
     log_path = f"/sdcard/Android/data/{package_name}/files/Maa/debug/asst.log"
     text = ""
     if os.path.isdir("/data/data/com.termux"):
+        n = max(100, min(int(lines or 800), 3000))
         proc = subprocess.run(
-            ["su", "-c", f"tail -n {max(20, min(lines, 1000))} '{log_path}' 2>/dev/null"],
+            ["su", "-c", f"tail -n {n} '{log_path}' 2>/dev/null"],
             capture_output=True,
             timeout=15,
         )
@@ -110,7 +111,7 @@ def read_asst_diagnostics(package_name: str, lines: int = 200) -> dict[str, Any]
 
 
 def parse_asst_diagnostics(text: str) -> dict[str, Any]:
-    """解析 asst.log 尾部文本，提取最近一次 TaskChainStart 之后的失败原因与关键线索。"""
+    """解析 asst.log 尾部文本，提取最近一次 TaskChainStart 之后的失败原因与卡死循环线索。"""
     all_lines = text.splitlines()
     # 截取最近一次 TaskChainStart 之后的日志，避免被历史任务干扰
     start_idx = 0
@@ -122,6 +123,9 @@ def parse_asst_diagnostics(text: str) -> dict[str, Any]:
     taskchain = ""
     has_taskchain_error = False
     has_taskchain_completed = False
+    no_stage_template = ""
+    stage_swipe_count = 0
+    last_subtask = ""
     subtask_errors: list[str] = []
     failed_recognitions: list[str] = []
     err_lines: list[str] = []
@@ -140,6 +144,16 @@ def parse_asst_diagnostics(text: str) -> dict[str, Any]:
         elif "TaskChainCompleted" in ln or "AllTasksCompleted" in ln:
             has_taskchain_completed = True
             summary_lines.append(ln[-180:])
+        elif "No stage template available" in ln:
+            no_stage_template = ln.split("]", 4)[-1].strip()[-140:]
+            summary_lines.append(no_stage_template)
+        elif "StageNavigationSlowlySwipe" in ln and "SubTaskStart" in ln:
+            stage_swipe_count += 1
+            last_subtask = "StageNavigationSlowlySwipe"
+        elif "SubTaskStart" in ln:
+            m = re.search(r'"task":"([^"]+)"', ln)
+            if m:
+                last_subtask = m.group(1)
         elif "SubTaskError" in ln:
             m = re.search(r'"first":\[([^\]]+)\]', ln)
             tag = m.group(1) if m else ln[-120:]
@@ -159,12 +173,104 @@ def parse_asst_diagnostics(text: str) -> dict[str, Any]:
         "taskchain": taskchain,
         "hasTaskChainError": has_taskchain_error,
         "hasTaskChainCompleted": has_taskchain_completed,
+        "noStageTemplate": no_stage_template,
+        "stageSwipeCount": stage_swipe_count,
+        "lastSubtask": last_subtask,
         "subtaskErrors": subtask_errors[-10:],
         "failedRecognitions": failed_recognitions[-10:],
         "errors": err_lines[-10:],
         "warnings": wrn_lines[-10:],
         "summaryLines": summary_lines[-15:],
     }
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int]:
+    """从 JPEG 二进制头快速解析 (width, height)，解析失败返回默认虚拟屏 (1280, 720)。"""
+    i = 2
+    n = len(data)
+    while i + 9 < n and data[i] == 0xFF:
+        marker = data[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            h = int.from_bytes(data[i + 5 : i + 7], "big")
+            w = int.from_bytes(data[i + 7 : i + 9], "big")
+            if w > 0 and h > 0:
+                return w, h
+            break
+        length = int.from_bytes(data[i + 2 : i + 4], "big")
+        if length < 2:
+            break
+        i += 2 + length
+    return 1280, 720
+
+
+def dispatch_virtual_display_input(
+    display_id: int,
+    *,
+    action: str,
+    x: float | None = None,
+    y: float | None = None,
+    x2: float | None = None,
+    y2: float | None = None,
+    duration_ms: int = 300,
+    key: str | int | None = None,
+    normalized: bool = False,
+    screen_w: int = 1280,
+    screen_h: int = 720,
+) -> dict[str, Any]:
+    """向 MAA-Meow 后台虚拟屏注入原生触控/按键事件（仅操作 display_id，绝不碰用户主屏）。"""
+    if display_id <= 0:
+        raise ValueError("后台虚拟屏未就绪（backgroundDisplayId <= 0），请先启动游戏或唤醒 MAA")
+    act = (action or "").strip().lower()
+    if act not in ("tap", "swipe", "key", "keyevent"):
+        raise ValueError(f"不支持的 input action: {action}（支持 tap / swipe / key）")
+
+    def _coord(val: float | None, limit: int, name: str) -> int:
+        if val is None:
+            raise ValueError(f"缺少坐标参数 {name}")
+        v = float(val)
+        if normalized:
+            v = v / 1000.0 * limit
+        return max(0, min(limit - 1, int(round(v))))
+
+    if act == "tap":
+        px, py = _coord(x, screen_w, "x"), _coord(y, screen_h, "y")
+        cmd_str = f"input touchscreen -d {int(display_id)} tap {px} {py}"
+        detail: dict[str, Any] = {"action": "tap", "displayId": display_id, "x": px, "y": py}
+    elif act == "swipe":
+        px1, py1 = _coord(x, screen_w, "x"), _coord(y, screen_h, "y")
+        px2, py2 = _coord(x2, screen_w, "x2"), _coord(y2, screen_h, "y2")
+        dur = max(50, min(int(duration_ms or 300), 3000))
+        cmd_str = f"input touchscreen -d {int(display_id)} swipe {px1} {py1} {px2} {py2} {dur}"
+        detail = {
+            "action": "swipe",
+            "displayId": display_id,
+            "x": px1,
+            "y": py1,
+            "x2": px2,
+            "y2": py2,
+            "durationMs": dur,
+        }
+    else:
+        raw_key = str(key or "").strip().upper()
+        if not raw_key:
+            raise ValueError("缺少 key 参数（如 BACK / KEYCODE_BACK / 4）")
+        if raw_key == "BACK":
+            raw_key = "KEYCODE_BACK"
+        elif raw_key == "HOME":
+            raw_key = "KEYCODE_HOME"
+        elif not re.match(r"^(?:KEYCODE_[A-Z0-9_]+|\d+)$", raw_key):
+            raise ValueError(f"非法 keyevent 参数: {raw_key}")
+        cmd_str = f"input -d {int(display_id)} keyevent {raw_key}"
+        detail = {"action": "key", "displayId": display_id, "key": raw_key}
+
+    if not os.path.isdir("/data/data/com.termux"):
+        return {"ok": True, "dryRun": True, "command": cmd_str, "screen": [screen_w, screen_h], **detail}
+
+    proc = subprocess.run(["su", "-c", cmd_str], capture_output=True, timeout=15)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip() or proc.stdout.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"虚拟屏输入失败: {err or proc.returncode}")
+    return {"ok": True, "command": cmd_str, "screen": [screen_w, screen_h], **detail}
 
 
 def _translate_status(v1_status: dict[str, Any]) -> dict[str, Any]:
@@ -324,7 +430,7 @@ def make_compat_server(
             qs = parse_qs(parsed.query)
             try:
                 if path == "/api/v1/ext/asst_diag":
-                    lines = int((qs.get("lines") or ["200"])[0])
+                    lines = int((qs.get("lines") or ["800"])[0])
                     return self._send_json(200, read_asst_diagnostics(target.package_name, lines=lines))
                 if path.startswith("/api/v1/"):
                     return self._proxy_v1("GET", path, parsed.query)
@@ -362,6 +468,32 @@ def make_compat_server(
             path = parsed.path
             body = self._read_json_body()
             try:
+                if path == "/api/v1/ext/input":
+                    display_id = int(body.get("displayId") or 0)
+                    screen_w, screen_h = 1280, 720
+                    if display_id <= 0:
+                        with MeowClient(target) as client:
+                            st = client.status()
+                            display_id = int(st.get("backgroundDisplayId") or -1)
+                            if display_id > 0 and body.get("normalized"):
+                                try:
+                                    screen_w, screen_h = _jpeg_size(client.screenshot())
+                                except Exception:
+                                    pass
+                    res = dispatch_virtual_display_input(
+                        display_id,
+                        action=str(body.get("action") or "tap"),
+                        x=body.get("x"),
+                        y=body.get("y"),
+                        x2=body.get("x2"),
+                        y2=body.get("y2"),
+                        duration_ms=int(body.get("durationMs") or body.get("duration") or 300),
+                        key=body.get("key"),
+                        normalized=bool(body.get("normalized", False)),
+                        screen_w=screen_w,
+                        screen_h=screen_h,
+                    )
+                    return self._send_json(200, res)
                 if path == "/api/v1/ext/copilot/fetch_and_save":
                     code = str(body.get("code") or "").strip()
                     raw_json = str(body.get("json") or "").strip()

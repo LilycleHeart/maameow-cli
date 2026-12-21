@@ -412,6 +412,36 @@ def cmd_screenshot(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_input(args: argparse.Namespace) -> int:
+    from maameow_cli.compat_bridge import _jpeg_size, dispatch_virtual_display_input
+
+    target = _target_from_args(args)
+    with MeowClient(target) as client:
+        st = client.status()
+        display_id = int(args.display_id or st.get("backgroundDisplayId") or -1)
+        screen_w, screen_h = 1280, 720
+        if display_id > 0 and getattr(args, "normalized", False):
+            try:
+                screen_w, screen_h = _jpeg_size(client.screenshot())
+            except Exception:
+                pass
+    res = dispatch_virtual_display_input(
+        display_id,
+        action=args.input_cmd,
+        x=getattr(args, "x", None),
+        y=getattr(args, "y", None),
+        x2=getattr(args, "x2", None),
+        y2=getattr(args, "y2", None),
+        duration_ms=getattr(args, "duration", 350),
+        key=getattr(args, "key", None),
+        normalized=bool(getattr(args, "normalized", False)),
+        screen_w=screen_w,
+        screen_h=screen_h,
+    )
+    _emit(res, args.as_json)
+    return 0
+
+
 def cmd_schedule(args: argparse.Namespace) -> int:
     target = _target_from_args(args)
     with MeowClient(target) as client:
@@ -727,6 +757,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_shot = sub.add_parser("screenshot", help="抓取后台虚拟屏当前游戏画面（JPEG）")
     p_shot.add_argument("-o", "--output", default="maameow-shot.jpg", help="保存路径（默认 maameow-shot.jpg）")
     p_shot.set_defaults(func=cmd_screenshot)
+
+    # input (virtual display touch/key)
+    p_inp = sub.add_parser("input", help="向 MAA 后台虚拟屏注入原生触控/按键（不碰主屏）")
+    p_inp.add_argument("--display-id", type=int, default=0, help="指定虚拟屏 displayId，默认自动从 status 获取")
+    inp_sub = p_inp.add_subparsers(dest="input_cmd", required=True)
+    p_tap = inp_sub.add_parser("tap", help="点击虚拟屏坐标")
+    p_tap.add_argument("x", type=float)
+    p_tap.add_argument("y", type=float)
+    p_tap.add_argument("--normalized", action="store_true", help="使用 0~1000 归一化坐标")
+    p_tap.set_defaults(func=cmd_input)
+    p_swp = inp_sub.add_parser("swipe", help="滑动虚拟屏")
+    p_swp.add_argument("x", type=float)
+    p_swp.add_argument("y", type=float)
+    p_swp.add_argument("x2", type=float)
+    p_swp.add_argument("y2", type=float)
+    p_swp.add_argument("--duration", type=int, default=350)
+    p_swp.add_argument("--normalized", action="store_true")
+    p_swp.set_defaults(func=cmd_input)
+    p_key = inp_sub.add_parser("key", help="发送按键事件（如 BACK）")
+    p_key.add_argument("key")
+    p_key.set_defaults(func=cmd_input)
 
     # schedule
     p_sch = sub.add_parser("schedule", help="查看与启停定时任务策略")

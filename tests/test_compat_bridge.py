@@ -150,13 +150,32 @@ class CompatBridgeTest(unittest.TestCase):
 
         diag = parse_asst_diagnostics(
             'TaskChainStart {"taskchain":"Copilot"}\n'
+            'No stage template available, using image-based OCR for UR-EX-8\n'
+            'SubTaskStart {"details":{"task":"StageNavigationSlowlySwipeLeft"}}\n'
+            'SubTaskStart {"details":{"task":"StageNavigationSlowlySwipeLeft"}}\n'
+            'SubTaskStart {"details":{"task":"StageNavigationSlowlySwipeLeft"}}\n'
             '{"cur_retry":3,"to_be_recognized":["BattleStartNormal","BattleStartRaid"]}\n'
             'SubTaskError {"first":["BattleStartAll"]}\n'
             'TaskChainError {"taskchain":"Copilot"}\n'
         )
         self.assertTrue(diag["hasTaskChainError"])
         self.assertEqual(diag["taskchain"], "Copilot")
+        self.assertEqual(diag["stageSwipeCount"], 3)
+        self.assertIn("UR-EX-8", diag["noStageTemplate"])
         self.assertTrue(any("BattleStartNormal" in x for x in diag["failedRecognitions"]))
+
+        # 验证 /api/v1/ext/input 后台虚拟屏触控（非手机环境走 dryRun 校验坐标与命令）
+        code, raw = self._req(
+            "POST",
+            "/api/v1/ext/input",
+            {"action": "tap", "displayId": 3, "x": 500, "y": 500, "normalized": True},
+        )
+        self.assertEqual(code, 200)
+        inp = json.loads(raw)
+        self.assertTrue(inp["ok"])
+        self.assertEqual(inp["x"], 640)
+        self.assertEqual(inp["y"], 360)
+        self.assertIn("-d 3 tap 640 360", inp["command"])
 
 
 if __name__ == "__main__":
