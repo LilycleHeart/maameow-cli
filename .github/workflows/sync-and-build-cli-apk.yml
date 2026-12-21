@@ -1,0 +1,203 @@
+name: Sync Upstream MAA-Meow & Build CLI APK
+
+on:
+  schedule:
+    # 每日 UTC 04:00 (北京时间 12:00) 检查上游 Aliothmoon/MAA-Meow 是否有新 Release
+    - cron: '0 4 * * *'
+  push:
+    paths:
+      - 'overlay/**'
+      - 'scripts/**'
+      - '.github/workflows/sync-and-build-cli-apk.yml'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: '上游 Aliothmoon/MAA-Meow 的 tag / branch / commit（留空则自动取最新 Release tag）'
+        required: false
+        default: ''
+      build_type:
+        description: '构建类型：release（需要配置签名 Secrets）或 debug（免签名，包名 .dev 可与原版共存）'
+        required: false
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+      maafw_tag:
+        description: '可选：覆盖 setup_maa_core.py 中的 MaaFramework 版本'
+        required: false
+        default: ''
+      publish_release:
+        description: '是否在当前仓库发布 GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_ref: ${{ steps.resolve.outputs.upstream_ref }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve target upstream ref
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ github.event.inputs.upstream_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_REF" ]; then
+            REF="$INPUT_REF"
+          else
+            REF=$(gh api repos/Aliothmoon/MAA-Meow/releases/latest --jq '.tag_name')
+          fi
+          TAG="${REF}-cli"
+          echo "upstream_ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              echo "Release $TAG 已存在，跳过构建。"
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve-upstream
+    if: needs.resolve-upstream.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout maameow-cli
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream Aliothmoon/MAA-Meow
+        uses: actions/checkout@v4
+        with:
+          repository: Aliothmoon/MAA-Meow
+          ref: ${{ needs.resolve-upstream.outputs.upstream_ref }}
+          path: upstream-src
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run static symbol compatibility check
+        run: |
+          python scripts/check_compat.py --upstream upstream-src
+
+      - name: Apply minimal CLI overlay (+1 line to MaaApplication.kt)
+        run: |
+          python scripts/apply_overlay.py --upstream upstream-src
+          echo "=== 上游原有文件 Diff（应仅 1 行）==="
+          git -C upstream-src diff
+
+      - name: Set up JDK 25 (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Install NDK and CMake
+        run: |
+          sdkmanager --install "ndk;29.0.14206865" "cmake;3.22.1"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-maameow-${{ hashFiles('upstream-src/**/*.gradle.kts', 'upstream-src/**/gradle-wrapper.properties', 'upstream-src/**/libs.versions.toml') }}
+          restore-keys: |
+            gradle-maameow-
+
+      - name: Download and deploy MAA Core
+        working-directory: upstream-src
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAAFW_TAG: ${{ github.event.inputs.maafw_tag }}
+        run: |
+          EXTRA=""
+          if [ -n "$MAAFW_TAG" ]; then
+            EXTRA="--maafw-tag $MAAFW_TAG"
+          fi
+          python scripts/setup_maa_core.py --clean $EXTRA
+          python scripts/check_core_symbols.py
+
+      - name: Prepare optional release keystore
+        id: keystore
+        if: (github.event.inputs.build_type != 'debug')
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build APK
+        working-directory: upstream-src
+        env:
+          SENTRY_DSN: ''
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          BUILD_TYPE: ${{ github.event.inputs.build_type || 'debug' }}
+          HAS_KEYSTORE: ${{ steps.keystore.outputs.has_keystore || 'false' }}
+        run: |
+          chmod +x ./gradlew
+          if [ "$BUILD_TYPE" = "release" ] || [ "$HAS_KEYSTORE" = "true" ]; then
+            ./gradlew assembleRelease -Pmaa.abi=arm64-v8a
+          else
+            ./gradlew assembleDebug -Pmaa.abi=arm64-v8a
+          fi
+
+      - name: Run Python CLI unit tests
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Package CLI client tarball
+        run: |
+          mkdir -p dist-artifacts
+          tar -czf dist-artifacts/maameow-cli-client.tar.gz pyproject.toml README.md maameow_cli
+          find upstream-src/app/build/outputs/apk -name '*.apk' -exec cp {} dist-artifacts/ \;
+          ls -lh dist-artifacts/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: maameow-cli-${{ needs.resolve-upstream.outputs.upstream_ref }}
+          path: dist-artifacts/*
+
+      - name: Publish GitHub Release
+        if: (github.event_name == 'schedule') || (github.event.inputs.publish_release == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-upstream.outputs.release_tag }}
+          REF: ${{ needs.resolve-upstream.outputs.upstream_ref }}
+        run: |
+          NOTES="基于上游 Aliothmoon/MAA-Meow \`${REF}\` 自动合入极薄 CLI 扩展包构建（上游仅改 1 行）。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-artifacts/* --clobber
+          else
+            gh release create "$TAG" dist-artifacts/* --title "MAA-Meow CLI ${REF}" --notes "$NOTES"
+          fi

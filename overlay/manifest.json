@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "name": "maameow-cli-overlay",
+  "protocol_version": "v1",
+  "upstream_repo": "Aliothmoon/MAA-Meow",
+  "tested_upstream_ref": "v0.30.2",
+  "tested_upstream_commit": "6bca55e",
+  "copy_dirs": [
+    "app/src/main/java/com/aliothmoon/maameow/cli"
+  ],
+  "injections": [
+    {
+      "id": "maa_application_cli_bootstrap",
+      "file": "app/src/main/java/com/aliothmoon/maameow/MaaApplication.kt",
+      "description": "在 MaaApplication.postCreateApplication() 末尾挂载 CLI 服务引导（仅 1 行）",
+      "anchor": "        doSyncScheduleAlarms()",
+      "position": "after",
+      "snippet": "        com.aliothmoon.maameow.cli.CliServerBootstrap.start(this) // maameow-cli-overlay",
+      "marker": "maameow-cli-overlay"
+    }
+  ]
+}

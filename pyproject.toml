@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maameow-cli"
+version = "0.1.0"
+description = "MAA-Meow Android 极薄补丁与跨端 CLI 控制工具（手机 Termux / PC ADB / 远程 HTTP / SSH 通用）"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "AGPL-3.0-or-later" }
+dependencies = []
+
+[project.scripts]
+meow = "maameow_cli.cli:main"
+maameow = "maameow_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["maameow_cli*"]

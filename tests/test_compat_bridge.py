@@ -1,0 +1,118 @@
+"""端到端测试 compat_bridge.py 对旧版 maa_bridge.py (maa-astrbot) 协议的兼容性。"""
+from __future__ import annotations
+
+import http.client
+import json
+import threading
+import unittest
+
+from maameow_cli.compat_bridge import make_compat_server
+from maameow_cli.config import TargetConfig
+from tests.test_cli_client_and_commands import FAKE_JPEG, MOCK_TOKEN, start_mock_server
+
+
+class CompatBridgeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.upstream, cls.upstream_thread, cls.state = start_mock_server()
+        target = TargetConfig(
+            transport="local",
+            host="127.0.0.1",
+            port=cls.upstream.server_port,
+            token=MOCK_TOKEN,
+        )
+        cls.compat = make_compat_server(target, listen_host="127.0.0.1", listen_port=0)
+        cls.compat_thread = threading.Thread(target=cls.compat.serve_forever, daemon=True)
+        cls.compat_thread.start()
+        cls.compat_port = cls.compat.server_port
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.compat.shutdown()
+        cls.compat.server_close()
+        cls.upstream.shutdown()
+        cls.upstream.server_close()
+
+    def _req(self, method: str, path: str, body: dict | None = None) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.compat_port, timeout=10)
+        headers = {}
+        raw = b""
+        if body is not None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=raw, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        status = resp.status
+        conn.close()
+        return status, data
+
+    def test_legacy_maa_astrbot_endpoints(self) -> None:
+        code, raw = self._req("GET", "/ping")
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["ok"])
+
+        code, raw = self._req("GET", "/status")
+        self.assertEqual(code, 200)
+        st = json.loads(raw)
+        self.assertTrue(st["ok"])
+        self.assertTrue(st["app_running"])
+        self.assertIn("task_running", st)
+
+        code, raw = self._req("GET", "/capabilities")
+        self.assertEqual(code, 200)
+        caps = json.loads(raw)
+        self.assertEqual(caps["task_types"][0]["type"], "Fight")
+
+        code, raw = self._req("GET", "/profiles")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["profiles"][0]["name"], "日常配置")
+
+        code, raw = self._req("GET", "/result?what=OperBoxInfo")
+        self.assertEqual(code, 200)
+        res_ob = json.loads(raw)
+        self.assertTrue(res_ob["ok"])
+        self.assertEqual(len(res_ob["data"]["details"]["own_opers"]), 2)
+
+        code, raw = self._req("GET", "/result?what=DepotInfo")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["data"]["details"]["items"]["30012"], 180)
+
+        code, raw = self._req("GET", "/screenshot")
+        self.assertEqual(code, 200)
+        self.assertEqual(raw, FAKE_JPEG)
+
+        code, raw = self._req("POST", "/run", {"tasks": [{"type": "Fight", "params": {"stage1": "1-7"}}], "client": "Bilibili"})
+        self.assertEqual(code, 200)
+        run_res = json.loads(raw)
+        self.assertTrue(run_res["ok"])
+        self.assertTrue(run_res["skip_countdown"]["skipped"])
+
+        code, raw = self._req("POST", "/copilot", {"code": "prts://12345"})
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["ok"])
+
+        code, raw = self._req("POST", "/raw", {"type": "Recruit", "params": {"confirm": [-1]}})
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["ok"])
+
+        code, raw = self._req("POST", "/stop", {})
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["ok"])
+
+        # 验证 /api/v1/* 透明代理转发（供同机 AstrBot 直接调新版全量能力）
+        code, raw = self._req("GET", "/api/v1/doctor")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["appVersion"], "0.30.2")
+
+        code, raw = self._req("GET", "/api/v1/screenshot")
+        self.assertEqual(code, 200)
+        self.assertEqual(raw, FAKE_JPEG)
+
+        code, raw = self._req("POST", "/api/v1/copilot/inspect", {"code": "prts://12345"})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["stageName"], "12-17")
+
+
+if __name__ == "__main__":
+    unittest.main()
