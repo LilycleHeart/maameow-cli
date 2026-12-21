@@ -316,6 +316,27 @@ def cmd_copilot(args: argparse.Namespace) -> int:
                 force=args.force,
             )
             return _maybe_wait(client, args, res)
+        if action == "auto":
+            code, raw_json = _resolve_copilot_source(args.source)
+            body: dict[str, Any] = {
+                "raid": bool(args.raid),
+                "times": max(1, int(args.times or 1)),
+                "formation": True if args.formation is None else bool(args.formation),
+                "support": bool(args.support),
+                "ignoreRequirements": bool(args.ignore_requirements),
+                "useSanityPotion": bool(args.use_sanity_potion),
+                "wakeup": not bool(args.no_wakeup),
+                "force": bool(args.force),
+            }
+            if code:
+                body["code"] = code
+            if raw_json:
+                body["json"] = raw_json
+                body["fileName"] = Path(args.source).name
+            if args.client:
+                body["clientType"] = args.client
+            res = client.transport.request_json("POST", "/api/v1/ext/copilot/auto", body=body, timeout=60.0)
+            return _maybe_wait(client, args, res)
     return 2
 
 
@@ -664,6 +685,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_crun.add_argument("--wait", action="store_true")
     p_crun.add_argument("--wait-timeout", type=float, default=3600.0)
     p_crun.set_defaults(func=cmd_copilot)
+
+    p_cauto = cop_sub.add_parser("auto", help="自动唤醒回主页 + copilot_list 自动导航进关抄作业（推荐）")
+    p_cauto.add_argument("source", help="神秘代码（如 prts://112620）或本地 JSON 文件路径")
+    p_cauto.add_argument("--raid", action="store_true", help="打突袭难度")
+    p_cauto.add_argument("--times", type=int, default=1, help="循环次数（默认 1）")
+    p_cauto.add_argument("--client", default=None)
+    p_cauto.add_argument("--formation", action=argparse.BooleanOptionalAction, default=True)
+    p_cauto.add_argument("--support", action="store_true", help="开启助战（support_unit_usage=1）")
+    p_cauto.add_argument("--ignore-requirements", action="store_true", help="忽略干员练度要求")
+    p_cauto.add_argument("--use-sanity-potion", action="store_true", help="允许使用理智药")
+    p_cauto.add_argument("--no-wakeup", action="store_true", help="不前置 StartUp 回主页")
+    p_cauto.add_argument("--force", action="store_true")
+    p_cauto.add_argument("--wait", action="store_true")
+    p_cauto.add_argument("--wait-timeout", type=float, default=3600.0)
+    p_cauto.set_defaults(func=cmd_copilot)
 
     # data
     p_data = sub.add_parser("data", help="读取结构化干员箱与仓库材料数据")

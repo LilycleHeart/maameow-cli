@@ -9,8 +9,13 @@
 """
 from __future__ import annotations
 
+import base64
 import json
+import os
+import re
+import subprocess
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -18,6 +23,148 @@ from urllib.parse import parse_qs, urlparse
 from maameow_cli.client import MeowClient
 from maameow_cli.config import TargetConfig
 from maameow_cli.transport import ApiError, TransportError
+
+PRTS_COPILOT_GET_URL = "https://prts.maa.plus/copilot/get/{cid}"
+
+
+def parse_prts_id(raw: str) -> int | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    m = re.search(r"(?:prts://|maa://)?(\d+)", s, re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def fetch_prts_copilot(code: str, timeout: float = 20.0) -> tuple[int, dict[str, Any], str]:
+    cid = parse_prts_id(code)
+    if cid is None:
+        raise ValueError(f"无法解析作业神秘代码: {code}")
+    req = urllib.request.Request(
+        PRTS_COPILOT_GET_URL.format(cid=cid),
+        headers={"User-Agent": "maameow-cli/0.1", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8", "replace"))
+    if payload.get("status_code") != 200 or not payload.get("data"):
+        raise ValueError(f"PRTS 作业站返回失败: status={payload.get('status_code')} msg={payload.get('message')}")
+    content = str(payload["data"].get("content") or "").strip()
+    if not content:
+        raise ValueError(f"作业 prts://{cid} 内容为空")
+    parsed = json.loads(content)
+    return cid, parsed, content
+
+
+def save_copilot_file_for_app(package_name: str, file_name: str, content: str) -> str:
+    """将作业 JSON 原子落盘到 MAA-Meow 外置 copilot 目录并保持 App 属主可读。"""
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", file_name)
+    if not safe_name.endswith(".json"):
+        safe_name += ".json"
+    copilot_dir = f"/storage/emulated/0/Android/data/{package_name}/files/Maa/copilot"
+    target_path = f"{copilot_dir}/{safe_name}"
+
+    if not os.path.isdir("/data/data/com.termux"):
+        # 非手机环境（如单测或 PC）：落到本地临时目录
+        import tempfile
+
+        local_dir = os.path.join(tempfile.gettempdir(), "maameow-copilot")
+        os.makedirs(local_dir, exist_ok=True)
+        local_path = os.path.join(local_dir, safe_name)
+        with open(local_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return local_path
+
+    b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    shell_cmd = (
+        f"mkdir -p '{copilot_dir}' && "
+        f"OWNER=$(stat -c '%u:%g' '{copilot_dir}' 2>/dev/null || echo '') && "
+        f"base64 -d > '{target_path}.tmp' && "
+        f"mv -f '{target_path}.tmp' '{target_path}' && "
+        f"chmod 660 '{target_path}' && "
+        f"if [ -n \"$OWNER\" ]; then chown \"$OWNER\" '{target_path}' 2>/dev/null || true; fi"
+    )
+    proc = subprocess.run(
+        ["su", "-c", shell_cmd],
+        input=b64.encode("ascii"),
+        capture_output=True,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"写入作业文件失败: {err or proc.returncode}")
+    return target_path
+
+
+def read_asst_diagnostics(package_name: str, lines: int = 200) -> dict[str, Any]:
+    """从 MAA-Meow 的 asst.log 提取最近一次任务链的结构化诊断摘要。"""
+    log_path = f"/sdcard/Android/data/{package_name}/files/Maa/debug/asst.log"
+    text = ""
+    if os.path.isdir("/data/data/com.termux"):
+        proc = subprocess.run(
+            ["su", "-c", f"tail -n {max(20, min(lines, 1000))} '{log_path}' 2>/dev/null"],
+            capture_output=True,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            text = proc.stdout.decode("utf-8", "replace")
+    return parse_asst_diagnostics(text)
+
+
+def parse_asst_diagnostics(text: str) -> dict[str, Any]:
+    """解析 asst.log 尾部文本，提取最近一次 TaskChainStart 之后的失败原因与关键线索。"""
+    all_lines = text.splitlines()
+    # 截取最近一次 TaskChainStart 之后的日志，避免被历史任务干扰
+    start_idx = 0
+    for idx, ln in enumerate(all_lines):
+        if "TaskChainStart" in ln:
+            start_idx = idx
+    recent = all_lines[start_idx:]
+
+    taskchain = ""
+    has_taskchain_error = False
+    has_taskchain_completed = False
+    subtask_errors: list[str] = []
+    failed_recognitions: list[str] = []
+    err_lines: list[str] = []
+    wrn_lines: list[str] = []
+    summary_lines: list[str] = []
+
+    for ln in recent:
+        if "TaskChainStart" in ln:
+            m = re.search(r'"taskchain":"([^"]+)"', ln)
+            if m:
+                taskchain = m.group(1)
+            summary_lines.append(ln[-180:])
+        elif "TaskChainError" in ln:
+            has_taskchain_error = True
+            summary_lines.append(ln[-180:])
+        elif "TaskChainCompleted" in ln or "AllTasksCompleted" in ln:
+            has_taskchain_completed = True
+            summary_lines.append(ln[-180:])
+        elif "SubTaskError" in ln:
+            m = re.search(r'"first":\[([^\]]+)\]', ln)
+            tag = m.group(1) if m else ln[-120:]
+            subtask_errors.append(tag)
+            summary_lines.append(ln[-180:])
+        elif "to_be_recognized" in ln and '"cur_retry":3' in ln:
+            m = re.search(r'"to_be_recognized":\[([^\]]+)\]', ln)
+            if m:
+                failed_recognitions.append(m.group(1))
+        if "[ERR]" in ln:
+            err_lines.append(ln[-220:])
+        elif "[WRN]" in ln and "filenum_ctrl" not in ln:
+            wrn_lines.append(ln[-200:])
+
+    return {
+        "ok": True,
+        "taskchain": taskchain,
+        "hasTaskChainError": has_taskchain_error,
+        "hasTaskChainCompleted": has_taskchain_completed,
+        "subtaskErrors": subtask_errors[-10:],
+        "failedRecognitions": failed_recognitions[-10:],
+        "errors": err_lines[-10:],
+        "warnings": wrn_lines[-10:],
+        "summaryLines": summary_lines[-15:],
+    }
 
 
 def _translate_status(v1_status: dict[str, Any]) -> dict[str, Any]:
@@ -176,6 +323,9 @@ def make_compat_server(
             path = parsed.path
             qs = parse_qs(parsed.query)
             try:
+                if path == "/api/v1/ext/asst_diag":
+                    lines = int((qs.get("lines") or ["200"])[0])
+                    return self._send_json(200, read_asst_diagnostics(target.package_name, lines=lines))
                 if path.startswith("/api/v1/"):
                     return self._proxy_v1("GET", path, parsed.query)
                 if path == "/ping":
@@ -212,6 +362,106 @@ def make_compat_server(
             path = parsed.path
             body = self._read_json_body()
             try:
+                if path == "/api/v1/ext/copilot/fetch_and_save":
+                    code = str(body.get("code") or "").strip()
+                    raw_json = str(body.get("json") or "").strip()
+                    if code:
+                        cid, data, content = fetch_prts_copilot(code)
+                        saved_path = save_copilot_file_for_app(target.package_name, f"{cid}.json", content)
+                        return self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "id": cid,
+                                "code": f"prts://{cid}",
+                                "savedPath": saved_path,
+                                "data": data,
+                            },
+                        )
+                    if raw_json:
+                        data = json.loads(raw_json)
+                        fname = str(body.get("fileName") or f"cli_{int(time.time())}.json")
+                        saved_path = save_copilot_file_for_app(target.package_name, fname, raw_json)
+                        return self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "id": 0,
+                                "code": "",
+                                "savedPath": saved_path,
+                                "data": data,
+                            },
+                        )
+                    return self._send_json(400, {"ok": False, "error": "需要 code 或 json 参数"})
+                if path == "/api/v1/ext/copilot/auto":
+                    code = str(body.get("code") or "").strip()
+                    saved_path = str(body.get("savedPath") or "").strip()
+                    raw_json = str(body.get("json") or "").strip()
+                    data: dict[str, Any] = {}
+                    cid = 0
+                    if not saved_path:
+                        if code:
+                            cid, data, content = fetch_prts_copilot(code)
+                            saved_path = save_copilot_file_for_app(target.package_name, f"{cid}.json", content)
+                        elif raw_json:
+                            data = json.loads(raw_json)
+                            fname = str(body.get("fileName") or f"cli_{int(time.time())}.json")
+                            saved_path = save_copilot_file_for_app(target.package_name, fname, raw_json)
+                        else:
+                            return self._send_json(400, {"ok": False, "error": "需要 code、savedPath 或 json"})
+
+                    times = max(1, int(body.get("times") or body.get("loopTimes") or 1))
+                    is_raid = bool(body.get("raid", body.get("isRaid", False)))
+                    formation = bool(body.get("formation", True))
+                    use_support = bool(body.get("support", body.get("useSupportUnit", False)))
+                    support_usage = int(body.get("supportUnitUsage") or (1 if use_support else 0))
+                    ignore_req = bool(body.get("ignoreRequirements", body.get("ignoreReq", False)))
+                    use_potion = bool(body.get("useSanityPotion", False))
+                    add_trust = bool(body.get("addTrust", False))
+                    include_startup = bool(body.get("wakeup", True))
+                    client_type = str(body.get("clientType") or body.get("client") or "").strip() or None
+                    force = bool(body.get("force", True))
+
+                    raw_tasks: list[dict[str, Any]] = []
+                    if include_startup:
+                        startup_params: dict[str, Any] = {"start_game_enabled": True}
+                        if client_type:
+                            startup_params["client_type"] = client_type
+                        raw_tasks.append({"type": "StartUp", "params": startup_params})
+
+                    copilot_list = [
+                        {"id": i, "filename": saved_path, "is_raid": is_raid}
+                        for i in range(times)
+                    ]
+                    raw_tasks.append(
+                        {
+                            "type": "Copilot",
+                            "params": {
+                                "copilot_list": copilot_list,
+                                "formation": formation,
+                                "support_unit_usage": support_usage,
+                                "add_trust": add_trust,
+                                "ignore_requirements": ignore_req,
+                                "loop_times": 1,
+                                "use_sanity_potion": use_potion,
+                            },
+                        }
+                    )
+
+                    with MeowClient(target) as client:
+                        payload: dict[str, Any] = {"tasks": raw_tasks, "force": force}
+                        if client_type:
+                            payload["clientType"] = client_type
+                        res = client.transport.request_json("POST", "/api/v1/raw", body=payload, timeout=60.0)
+                    res["savedPath"] = saved_path
+                    if cid:
+                        res["code"] = f"prts://{cid}"
+                    if data:
+                        res["stageName"] = data.get("stage_name", "")
+                        res["title"] = (data.get("doc") or {}).get("title", "")
+                    res["raid"] = is_raid
+                    res["times"] = times
+                    return self._send_json(200, res)
                 if path.startswith("/api/v1/"):
                     return self._proxy_v1("POST", path, parsed.query, body)
                 with MeowClient(target) as client:

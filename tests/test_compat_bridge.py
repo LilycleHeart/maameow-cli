@@ -113,6 +113,51 @@ class CompatBridgeTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(raw)["stageName"], "12-17")
 
+        # 验证新增扩展端点：asst_diag 与 copilot/fetch_and_save
+        code, raw = self._req("GET", "/api/v1/ext/asst_diag?lines=50")
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["ok"])
+
+        code, raw = self._req(
+            "POST",
+            "/api/v1/ext/copilot/fetch_and_save",
+            {"json": '{"stage_name":"act47side_ex08","opers":[],"actions":[]}', "fileName": "test_ex8.json"},
+        )
+        self.assertEqual(code, 200)
+        saved = json.loads(raw)
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["data"]["stage_name"], "act47side_ex08")
+
+        # 验证 /api/v1/ext/copilot/auto 自动拼装 StartUp + copilot_list
+        code, raw = self._req(
+            "POST",
+            "/api/v1/ext/copilot/auto",
+            {"savedPath": saved["savedPath"], "raid": True, "times": 2, "support": True, "clientType": "Bilibili"},
+        )
+        self.assertEqual(code, 200)
+        auto_res = json.loads(raw)
+        self.assertTrue(auto_res["ok"])
+        self.assertTrue(auto_res["raid"])
+        self.assertEqual(auto_res["times"], 2)
+        last_raw_req = [b for m, p, b in self.state.last_requests if m == "POST" and p == "/api/v1/raw"][-1]
+        self.assertEqual(last_raw_req["tasks"][0]["type"], "StartUp")
+        self.assertEqual(last_raw_req["tasks"][1]["type"], "Copilot")
+        self.assertEqual(len(last_raw_req["tasks"][1]["params"]["copilot_list"]), 2)
+        self.assertTrue(last_raw_req["tasks"][1]["params"]["copilot_list"][0]["is_raid"])
+        self.assertEqual(last_raw_req["tasks"][1]["params"]["support_unit_usage"], 1)
+
+        from maameow_cli.compat_bridge import parse_asst_diagnostics
+
+        diag = parse_asst_diagnostics(
+            'TaskChainStart {"taskchain":"Copilot"}\n'
+            '{"cur_retry":3,"to_be_recognized":["BattleStartNormal","BattleStartRaid"]}\n'
+            'SubTaskError {"first":["BattleStartAll"]}\n'
+            'TaskChainError {"taskchain":"Copilot"}\n'
+        )
+        self.assertTrue(diag["hasTaskChainError"])
+        self.assertEqual(diag["taskchain"], "Copilot")
+        self.assertTrue(any("BattleStartNormal" in x for x in diag["failedRecognitions"]))
+
 
 if __name__ == "__main__":
     unittest.main()
