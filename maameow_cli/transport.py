@@ -250,11 +250,14 @@ class MeowTransport:
             pkg = self.target.package_name
             remote_cmd = (
                 f"cat /sdcard/Android/data/{pkg}/files/Maa/cli.json 2>/dev/null || "
-                f"cat /sdcard/Android/data/{pkg}.dev/files/Maa/cli.json 2>/dev/null"
+                f"su -c 'cat /sdcard/Android/data/{pkg}/files/Maa/cli.json' 2>/dev/null || "
+                f"cat /sdcard/Android/data/{pkg}.dev/files/Maa/cli.json 2>/dev/null || "
+                f"su -c 'cat /sdcard/Android/data/{pkg}.dev/files/Maa/cli.json' 2>/dev/null"
             )
             try:
                 res = subprocess.run(
                     ssh_base + ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", self.target.ssh_host, remote_cmd],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -275,6 +278,8 @@ class MeowTransport:
         cmd = ssh_base + [
             "-N",
             "-o",
+            "BatchMode=yes",
+            "-o",
             "ExitOnForwardFailure=yes",
             "-o",
             "ConnectTimeout=8",
@@ -283,7 +288,12 @@ class MeowTransport:
             self.target.ssh_host,
         ]
         try:
-            self._ssh_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self._ssh_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
         except FileNotFoundError as exc:
             raise TransportError(f"找不到 ssh 可执行文件: {self.target.ssh_bin}") from exc
 
@@ -297,6 +307,28 @@ class MeowTransport:
         self.scheme = "http"
         self.host = "127.0.0.1"
         self.port = local_port
+
+        # 若远端 App 尚未运行或被系统冻结，尝试通过 SSH 唤醒解冻
+        if self.target.auto_wake and not self._probe_health_quick():
+            pkg = self.target.package_name
+            wake_cmd = (
+                f"su -c 'am start -n {pkg}/.MainActivity' >/dev/null 2>&1 || "
+                f"am start -n {pkg}/.MainActivity >/dev/null 2>&1"
+            )
+            try:
+                subprocess.run(
+                    ssh_base + ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", self.target.ssh_host, wake_cmd],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                )
+            except Exception:
+                pass
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if self._probe_health_quick():
+                    break
+                time.sleep(0.5)
 
     # ---------------------------------------------------------------- HTTP / SSE 请求
 
