@@ -10,7 +10,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /**
- * 版本化 REST + SSE 路由表（/api/v1/*）。
+ * 版本化 REST + SSE 路由表（`/api/v1` 前缀）。
  *
  * 只依赖 MeowGateway 抽象接口，不直接接触 MAA-Meow 内部业务类。
  */
