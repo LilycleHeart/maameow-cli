@@ -287,9 +287,6 @@ def cmd_copilot(args: argparse.Namespace) -> int:
         if action == "search":
             kw = args.keyword or ""
             lvl = args.level or ""
-            # 兼容只传位置参数为关卡代号（如 UR-EX-8）且传了 --raid 的习惯用法
-            if getattr(args, "raid", False) and not lvl and kw:
-                lvl, kw = kw, ""
             res = client.search_copilot(
                 keyword=kw,
                 level=lvl,

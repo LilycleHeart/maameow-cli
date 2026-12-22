@@ -156,6 +156,9 @@ class CompatBridgeTest(unittest.TestCase):
         self.assertIn("CliNav@TerminalActivity", last_ovr_req["tasks"])
         self.assertIn("CliNav@EnterZone", last_ovr_req["tasks"])
         self.assertIn("CliNav@StageReady", last_ovr_req["tasks"])
+        self.assertIn("#self", last_ovr_req["tasks"]["CliNav@GoTerminal"]["next"])
+        self.assertIn("#self", last_ovr_req["tasks"]["CliNav@TerminalActivity"]["next"])
+        self.assertIn("#self", last_ovr_req["tasks"]["CliNav@EnterZone"]["next"])
         self.assertIn("UR-EX-", last_ovr_req["tasks"]["CliNav@StageReady"]["text"])
         self.assertLessEqual(
             last_ovr_req["tasks"]["CliNav@StageReady"]["roi"][1] + last_ovr_req["tasks"]["CliNav@StageReady"]["roi"][3],

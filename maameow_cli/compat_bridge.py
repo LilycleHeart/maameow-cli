@@ -264,8 +264,8 @@ def build_activity_nav_template(
         "text": ["终端"],
         "roi": [820, 90, 260, 140],
         "postDelay": 2500,
-        "maxTimes": 3,
-        "next": [term_activity_key, enter_zone_key] if zone_texts else [term_activity_key],
+        "maxTimes": 4,
+        "next": ([term_activity_key, enter_zone_key, "#self"] if zone_texts else [term_activity_key, "#self"]),
     }
     tasks[term_activity_key] = {
         "doc": "终端页左下角白底黑字活动入口 OCR 识别点击（如 <未许之地>活动已开放）",
@@ -274,8 +274,8 @@ def build_activity_nav_template(
         "text": act_texts,
         "roi": [40, 460, 480, 200],
         "postDelay": 3500,
-        "maxTimes": 3,
-        "next": after_activity,
+        "maxTimes": 4,
+        "next": after_activity + ["#self"],
     }
     tasks[home_banner_key] = {
         "doc": "兜底：主界面右上角活动横幅 OCR 识别点击",
@@ -285,7 +285,7 @@ def build_activity_nav_template(
         "roi": [980, 80, 300, 200],
         "postDelay": 3500,
         "maxTimes": 2,
-        "next": after_activity,
+        "next": after_activity + ["#self"],
     }
     if zone_texts:
         tasks[enter_zone_key] = {
@@ -296,7 +296,7 @@ def build_activity_nav_template(
             "roi": [560, 180, 720, 460],
             "postDelay": 2500,
             "maxTimes": 4,
-            "next": [stage_ready_key, "Stop"] if stage_match_texts else ["Stop"],
+            "next": ([stage_ready_key, "#self", "Stop"] if stage_match_texts else ["#self", "Stop"]),
         }
     if stage_match_texts:
         tasks[stage_ready_key] = {
