@@ -1,6 +1,7 @@
 package com.aliothmoon.maameow.cli
 
 import android.content.Context
+import android.view.KeyEvent
 import com.aliothmoon.maameow.BuildConfig
 import com.aliothmoon.maameow.constant.Packages
 import com.aliothmoon.maameow.data.config.MaaPathConfig
@@ -20,11 +21,14 @@ import com.aliothmoon.maameow.data.repository.DepotRepository
 import com.aliothmoon.maameow.data.repository.DepotSnapshot
 import com.aliothmoon.maameow.data.repository.OperBoxRepository
 import com.aliothmoon.maameow.data.repository.OperBoxSnapshot
+import com.aliothmoon.maameow.data.resource.HotUpdateSync
 import com.aliothmoon.maameow.domain.launch.StartTaskChainUseCase
+import com.aliothmoon.maameow.domain.models.ClientResourceProfile
 import com.aliothmoon.maameow.domain.models.RunMode
 import com.aliothmoon.maameow.domain.service.CopilotManager
 import com.aliothmoon.maameow.domain.service.FrameSnapshotter
 import com.aliothmoon.maameow.domain.service.MaaCompositionService
+import com.aliothmoon.maameow.domain.service.MaaResourceLoader
 import com.aliothmoon.maameow.domain.service.MaaSessionLogger
 import com.aliothmoon.maameow.domain.service.RunLaunchSource
 import com.aliothmoon.maameow.domain.service.resolveStartResultMessage
@@ -44,6 +48,7 @@ import com.aliothmoon.maameow.schedule.service.ScheduleAlarmManager
 import com.aliothmoon.maameow.utils.JsonUtils
 import com.aliothmoon.maameow.utils.i18n.resolve
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.first
@@ -59,6 +64,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -66,6 +72,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.koin.core.context.GlobalContext
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
  * 唯一直接引用 MAA-Meow 内部业务类的适配层。
@@ -95,6 +102,8 @@ internal class MeowAdapter(
     private val scheduleRepository: ScheduleStrategyRepository by lazy { GlobalContext.get().get() }
     private val scheduleAlarmManager: ScheduleAlarmManager by lazy { GlobalContext.get().get() }
     private val updateService: UpdateService by lazy { GlobalContext.get().get() }
+    private val hotUpdateSync: HotUpdateSync by lazy { GlobalContext.get().get() }
+    private val resourceLoader: MaaResourceLoader by lazy { GlobalContext.get().get() }
 
     // ---------------------------------------------------------------- 健康与自检
 
@@ -889,6 +898,226 @@ internal class MeowAdapter(
         )
     }
 
+    override suspend fun hotUpdateResources(clientType: String?): JsonObject {
+        awaitTaskChainLoaded()
+        val resolved = normalizeClientType(clientType ?: taskChainState.clientType)
+        val metaClient = ClientResourceProfile.metadataClient(resolved)
+        val finished = withTimeoutOrNull(25_000L) {
+            hotUpdateSync.refreshAsync(metaClient).await()
+            true
+        } ?: false
+        val stageActRaw = hotUpdateSync.stageActivity()
+        val stageActEl: JsonElement = if (!stageActRaw.isNullOrBlank()) {
+            runCatching { json.parseToJsonElement(stageActRaw) }.getOrDefault(JsonNull)
+        } else {
+            JsonNull
+        }
+        return buildJsonObject {
+            put("ok", true)
+            put("clientType", resolved)
+            put("metadataClient", metaClient)
+            put("completed", finished)
+            put("revision", hotUpdateSync.revision.value)
+            put("coreRevision", hotUpdateSync.coreRevision.value)
+            put("stageActivity", stageActEl)
+        }
+    }
+
+    // ---------------------------------------------------------------- 任务覆写与原生导航模板
+
+    override suspend fun getTaskOverrides(): JsonObject = withContext(Dispatchers.IO) {
+        runCatching { pathConfig.ensureOverridesTemplate() }
+        val file = pathConfig.overrideTasksFile
+        val rawText = if (file.isFile) runCatching { file.readText() }.getOrDefault("{}") else "{}"
+        val parsed = runCatching { json.parseToJsonElement(rawText).jsonObject }.getOrDefault(JsonObject(emptyMap()))
+        buildJsonObject {
+            put("ok", true)
+            put("enabled", appSettings.tasksOverrideEnabled.value)
+            put("path", file.absolutePath)
+            put("keyCount", parsed.size)
+            put("tasks", parsed)
+        }
+    }
+
+    override suspend fun updateTaskOverrides(body: JsonObject): JsonObject = withContext(Dispatchers.IO) {
+        val mode = body["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "merge"
+        val enabled = body["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
+        val incomingTasks = body["tasks"] as? JsonObject
+        val deleteKeys = (body["deleteKeys"] as? JsonArray)
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            ?.toSet()
+            .orEmpty()
+
+        runCatching { pathConfig.ensureOverridesTemplate() }
+        val file = pathConfig.overrideTasksFile
+        val existing = if (file.isFile) {
+            runCatching { json.parseToJsonElement(file.readText()).jsonObject }.getOrDefault(JsonObject(emptyMap()))
+        } else {
+            JsonObject(emptyMap())
+        }
+
+        val nextMap = LinkedHashMap<String, JsonElement>()
+        if (mode == "replace") {
+            if (incomingTasks != null) {
+                nextMap.putAll(incomingTasks)
+            }
+        } else {
+            nextMap.putAll(existing)
+            if (incomingTasks != null) {
+                nextMap.putAll(incomingTasks)
+            }
+        }
+        for (dk in deleteKeys) {
+            nextMap.remove(dk)
+        }
+
+        val nextObj = JsonObject(nextMap)
+        val encoded = json.encodeToString(JsonObject.serializer(), nextObj)
+        file.parentFile?.mkdirs()
+        val tmp = java.io.File(file.parentFile, ".${file.name}.tmp")
+        tmp.writeText(encoded)
+        if (!tmp.renameTo(file)) {
+            file.writeText(encoded)
+            tmp.delete()
+        }
+
+        appSettings.setTasksOverrideEnabled(enabled)
+        resourceLoader.invalidate()
+
+        buildJsonObject {
+            put("ok", true)
+            put("mode", mode)
+            put("enabled", enabled)
+            put("path", file.absolutePath)
+            put("keyCount", nextObj.size)
+            put("keys", buildJsonArray { nextObj.keys.forEach { add(JsonPrimitive(it)) } })
+            put("invalidated", true)
+        }
+    }
+
+    // ---------------------------------------------------------------- 后台虚拟屏原生触控（息屏可用）
+
+    override suspend fun dispatchInput(body: JsonObject): JsonObject {
+        val remote = RemoteServiceManager.getInstanceOrNull()
+            ?: return fail("service_unavailable", "提权服务未连接，无法向后台虚拟屏注入事件")
+        val action = body["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "tap"
+        val normalized = body["normalized"]?.jsonPrimitive?.booleanOrNull ?: false
+        val screenW = body["screenW"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: 1280
+        val screenH = body["screenH"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: 720
+
+        fun coord(field: String, limit: Int): Int {
+            val raw = body[field]?.jsonPrimitive?.doubleOrNull
+                ?: throw IllegalArgumentException("缺少坐标参数: $field")
+            val scaled = if (normalized) raw / 1000.0 * limit else raw
+            return scaled.roundToInt().coerceIn(0, limit - 1)
+        }
+
+        val displayId = withContext(Dispatchers.IO) {
+            val cur = compositionService.backgroundDisplayId.value
+            if (cur > 0) {
+                // 调用 startVirtualDisplay 走原生 PowerController.ensureDisplayAwake 唤醒独立电源组
+                runCatching { remote.startVirtualDisplay() }.getOrDefault(cur)
+            } else {
+                runCatching { remote.startVirtualDisplay() }.getOrDefault(-1)
+            }
+        }
+        if (displayId <= 0) {
+            return fail("service_unavailable", "后台虚拟屏未就绪（displayId=$displayId）")
+        }
+
+        val wasIdle = compositionService.state.value.isIdle
+        if (wasIdle) {
+            withContext(Dispatchers.IO) { runCatching { remote.setUserActivityKeepAlive(true) } }
+        }
+        try {
+            return when (action) {
+                "tap" -> {
+                    val px = coord("x", screenW)
+                    val py = coord("y", screenH)
+                    val holdMs = (body["holdMs"]?.jsonPrimitive?.intOrNull ?: 60).coerceIn(20, 1500).toLong()
+                    withContext(Dispatchers.IO) { remote.touchDown(px, py, 0) }
+                    delay(holdMs)
+                    withContext(Dispatchers.IO) { remote.touchUp(px, py, 0) }
+                    buildJsonObject {
+                        put("ok", true)
+                        put("backend", "remote_service_native")
+                        put("action", "tap")
+                        put("displayId", displayId)
+                        put("x", px)
+                        put("y", py)
+                    }
+                }
+
+                "swipe" -> {
+                    val x1 = coord("x", screenW)
+                    val y1 = coord("y", screenH)
+                    val x2 = coord("x2", screenW)
+                    val y2 = coord("y2", screenH)
+                    val durationMs = (body["durationMs"]?.jsonPrimitive?.intOrNull
+                        ?: body["duration"]?.jsonPrimitive?.intOrNull
+                        ?: 350).coerceIn(80, 3000)
+                    val steps = (durationMs / 25).coerceIn(6, 25)
+                    val stepDelay = (durationMs / steps).coerceAtLeast(10).toLong()
+                    withContext(Dispatchers.IO) { remote.touchDown(x1, y1, 0) }
+                    for (i in 1..steps) {
+                        val t = i.toDouble() / steps.toDouble()
+                        val cx = (x1 + (x2 - x1) * t).roundToInt().coerceIn(0, screenW - 1)
+                        val cy = (y1 + (y2 - y1) * t).roundToInt().coerceIn(0, screenH - 1)
+                        delay(stepDelay)
+                        withContext(Dispatchers.IO) { remote.touchMove(cx, cy, 0) }
+                    }
+                    delay(30L)
+                    withContext(Dispatchers.IO) { remote.touchUp(x2, y2, 0) }
+                    buildJsonObject {
+                        put("ok", true)
+                        put("backend", "remote_service_native")
+                        put("action", "swipe")
+                        put("displayId", displayId)
+                        put("x", x1)
+                        put("y", y1)
+                        put("x2", x2)
+                        put("y2", y2)
+                        put("durationMs", durationMs)
+                    }
+                }
+
+                "key", "keyevent" -> {
+                    val rawKey = body["key"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase().orEmpty()
+                    val keyCode = parseAndroidKeyCode(rawKey)
+                        ?: return fail("invalid_argument", "不支持的按键: $rawKey（支持 BACK / HOME / ENTER / 数字 keyCode）")
+                    val sent = withContext(Dispatchers.IO) { remote.sendKey(keyCode, 0) }
+                    buildJsonObject {
+                        put("ok", sent)
+                        put("backend", "remote_service_native")
+                        put("action", "key")
+                        put("displayId", displayId)
+                        put("key", rawKey)
+                        put("keyCode", keyCode)
+                    }
+                }
+
+                else -> fail("invalid_argument", "不支持的 input action: $action（支持 tap / swipe / key）")
+            }
+        } finally {
+            if (wasIdle && compositionService.state.value.isIdle) {
+                delay(200L)
+                withContext(Dispatchers.IO) { runCatching { remote.setUserActivityKeepAlive(false) } }
+            }
+        }
+    }
+
+    private fun parseAndroidKeyCode(raw: String): Int? {
+        if (raw.isEmpty()) return null
+        raw.toIntOrNull()?.let { return it }
+        return when (raw) {
+            "BACK", "KEYCODE_BACK" -> KeyEvent.KEYCODE_BACK
+            "HOME", "KEYCODE_HOME" -> KeyEvent.KEYCODE_HOME
+            "ENTER", "KEYCODE_ENTER" -> KeyEvent.KEYCODE_ENTER
+            "ESC", "ESCAPE", "KEYCODE_ESCAPE" -> KeyEvent.KEYCODE_ESCAPE
+            else -> runCatching { KeyEvent.keyCodeFromString(raw) }.getOrNull()?.takeIf { it > 0 }
+        }
+    }
+
     // ---------------------------------------------------------------- 游戏生命周期与设置
 
     override suspend fun launchGame(clientType: String?): JsonObject {
@@ -920,6 +1149,7 @@ internal class MeowAdapter(
         put("startupBackend", appSettings.startupBackend.value.name)
         put("updateSource", appSettings.updateSource.value.name)
         put("muteOnGameLaunch", appSettings.muteOnGameLaunch.value)
+        put("tasksOverrideEnabled", appSettings.tasksOverrideEnabled.value)
     }
 
     override suspend fun updateSettings(body: JsonObject): JsonObject {
@@ -930,6 +1160,10 @@ internal class MeowAdapter(
         }
         body["muteOnGameLaunch"]?.jsonPrimitive?.booleanOrNull?.let {
             appSettings.setMuteOnGameLaunch(it)
+        }
+        body["tasksOverrideEnabled"]?.jsonPrimitive?.booleanOrNull?.let {
+            appSettings.setTasksOverrideEnabled(it)
+            resourceLoader.invalidate()
         }
         return getSettings()
     }

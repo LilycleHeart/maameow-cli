@@ -49,6 +49,12 @@ internal interface MeowGateway {
     suspend fun resourceStatus(): JsonObject
     suspend fun checkResourceUpdate(): JsonObject
     suspend fun downloadResourceUpdate(sourceName: String?): JsonObject
+    suspend fun hotUpdateResources(clientType: String?): JsonObject
+
+    suspend fun getTaskOverrides(): JsonObject
+    suspend fun updateTaskOverrides(body: JsonObject): JsonObject
+
+    suspend fun dispatchInput(body: JsonObject): JsonObject
 
     suspend fun launchGame(clientType: String?): JsonObject
     suspend fun closeGame(clientType: String?): JsonObject

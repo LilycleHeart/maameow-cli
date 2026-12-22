@@ -144,6 +144,25 @@ internal class CliRouter(
             val source = body["source"]?.jsonPrimitive?.contentOrNull
             return resultResponse(gateway.downloadResourceUpdate(source))
         }
+        if (m == "POST" && p == "/api/v1/resource/hot-update") {
+            val body = parseJsonBodyOrEmpty(req)
+            val client = body["clientType"]?.jsonPrimitive?.contentOrNull
+                ?: body["client"]?.jsonPrimitive?.contentOrNull
+            return resultResponse(gateway.hotUpdateResources(client))
+        }
+
+        // 任务覆写与原生导航模板热重载
+        if (m == "GET" && p == "/api/v1/overrides/tasks") {
+            return ok(gateway.getTaskOverrides())
+        }
+        if (m == "POST" && p == "/api/v1/overrides/tasks") {
+            return resultResponse(gateway.updateTaskOverrides(parseJsonBody(req)))
+        }
+
+        // 后台虚拟屏原生触控与按键（息屏可用）
+        if (m == "POST" && p == "/api/v1/input") {
+            return resultResponse(gateway.dispatchInput(parseJsonBody(req)))
+        }
 
         // 游戏生命周期
         if (m == "POST" && p == "/api/v1/game/launch") {

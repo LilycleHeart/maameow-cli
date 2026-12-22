@@ -233,6 +233,8 @@ def start_mock_server() -> tuple[ThreadingHTTPServer, threading.Thread, MockStat
                 return self._send_json(200, {"ok": True, "schedules": state.schedules})
             if path == "/api/v1/resource/status":
                 return self._send_json(200, {"ok": True, "currentVersion": "2026-12-20", "updateSource": "GITHUB", "process": {"state": "IDLE"}})
+            if path == "/api/v1/overrides/tasks":
+                return self._send_json(200, {"ok": True, "enabled": True, "path": "/tmp/tasks.json", "keyCount": 0, "tasks": {}})
             if path == "/api/v1/settings":
                 return self._send_json(200, {"ok": True, "runMode": state.run_mode, "muteOnGameLaunch": state.mute})
 
@@ -280,6 +282,15 @@ def start_mock_server() -> tuple[ThreadingHTTPServer, threading.Thread, MockStat
                 return self._send_json(200, {"ok": True, "available": False, "currentVersion": "2026-12-20"})
             if path == "/api/v1/resource/update":
                 return self._send_json(200, {"ok": True, "source": "GITHUB", "currentVersion": "2026-12-20"})
+            if path == "/api/v1/resource/hot-update":
+                return self._send_json(200, {"ok": True, "completed": True, "revision": 2, "coreRevision": 1, "stageActivity": {"Official": {}}})
+            if path == "/api/v1/overrides/tasks":
+                tasks_obj = body.get("tasks") or {}
+                return self._send_json(200, {"ok": True, "enabled": True, "keyCount": len(tasks_obj), "keys": list(tasks_obj.keys()), "invalidated": True})
+            if path == "/api/v1/input":
+                nx = int(round(float(body.get("x", 0)) * (1.28 if body.get("normalized") else 1.0)))
+                ny = int(round(float(body.get("y", 0)) * (0.72 if body.get("normalized") else 1.0)))
+                return self._send_json(200, {"ok": True, "backend": "remote_service_native", "action": body.get("action", "tap"), "displayId": 2, "x": nx, "y": ny})
             if path in ("/api/v1/game/launch", "/api/v1/game/close"):
                 return self._send_json(200, {"ok": True, "clientType": body.get("clientType") or "Bilibili"})
 

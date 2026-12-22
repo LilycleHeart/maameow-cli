@@ -128,23 +128,39 @@ class CompatBridgeTest(unittest.TestCase):
         self.assertTrue(saved["ok"])
         self.assertEqual(saved["data"]["stage_name"], "act47side_ex08")
 
-        # 验证 /api/v1/ext/copilot/auto 自动拼装 StartUp + copilot_list
+        # 验证 /api/v1/ext/copilot/auto 自动拼装 StartUp + 原生导航模板 Custom + copilot_list
         code, raw = self._req(
             "POST",
             "/api/v1/ext/copilot/auto",
-            {"savedPath": saved["savedPath"], "raid": True, "times": 2, "support": True, "clientType": "Bilibili"},
+            {
+                "savedPath": saved["savedPath"],
+                "raid": True,
+                "times": 2,
+                "support": True,
+                "clientType": "Bilibili",
+                "navActivity": "未许之地",
+                "navZone": "逃离哥伦比亚,EX",
+                "stageCode": "UR-EX-8",
+            },
         )
         self.assertEqual(code, 200)
         auto_res = json.loads(raw)
         self.assertTrue(auto_res["ok"])
         self.assertTrue(auto_res["raid"])
         self.assertEqual(auto_res["times"], 2)
+        self.assertEqual(auto_res["navTasks"], ["CliNav@Begin"])
+        last_ovr_req = [b for m, p, b in self.state.last_requests if m == "POST" and p == "/api/v1/overrides/tasks"][-1]
+        self.assertTrue(last_ovr_req["enabled"])
+        self.assertIn("CliNav@Begin", last_ovr_req["tasks"])
+        self.assertIn("CliNav@EnterZone", last_ovr_req["tasks"])
         last_raw_req = [b for m, p, b in self.state.last_requests if m == "POST" and p == "/api/v1/raw"][-1]
         self.assertEqual(last_raw_req["tasks"][0]["type"], "StartUp")
-        self.assertEqual(last_raw_req["tasks"][1]["type"], "Copilot")
-        self.assertEqual(len(last_raw_req["tasks"][1]["params"]["copilot_list"]), 2)
-        self.assertTrue(last_raw_req["tasks"][1]["params"]["copilot_list"][0]["is_raid"])
-        self.assertEqual(last_raw_req["tasks"][1]["params"]["support_unit_usage"], 1)
+        self.assertEqual(last_raw_req["tasks"][1]["type"], "Custom")
+        self.assertEqual(last_raw_req["tasks"][1]["params"]["task_names"], ["CliNav@Begin"])
+        self.assertEqual(last_raw_req["tasks"][2]["type"], "Copilot")
+        self.assertEqual(len(last_raw_req["tasks"][2]["params"]["copilot_list"]), 2)
+        self.assertTrue(last_raw_req["tasks"][2]["params"]["copilot_list"][0]["is_raid"])
+        self.assertEqual(last_raw_req["tasks"][2]["params"]["support_unit_usage"], 1)
 
         from maameow_cli.compat_bridge import parse_asst_diagnostics
 
@@ -164,7 +180,7 @@ class CompatBridgeTest(unittest.TestCase):
         self.assertIn("UR-EX-8", diag["noStageTemplate"])
         self.assertTrue(any("BattleStartNormal" in x for x in diag["failedRecognitions"]))
 
-        # 验证 /api/v1/ext/input 后台虚拟屏触控（非手机环境走 dryRun 校验坐标与命令）
+        # 验证 /api/v1/ext/input 走原生 /api/v1/input（RemoteService 息屏通道）
         code, raw = self._req(
             "POST",
             "/api/v1/ext/input",
@@ -173,9 +189,9 @@ class CompatBridgeTest(unittest.TestCase):
         self.assertEqual(code, 200)
         inp = json.loads(raw)
         self.assertTrue(inp["ok"])
+        self.assertEqual(inp["backend"], "remote_service_native")
         self.assertEqual(inp["x"], 640)
         self.assertEqual(inp["y"], 360)
-        self.assertIn("-d 3 tap 640 360", inp["command"])
 
 
 if __name__ == "__main__":

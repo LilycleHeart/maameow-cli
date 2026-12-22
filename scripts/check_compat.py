@@ -39,11 +39,13 @@ SYMBOL_CHECKS: tuple[SymbolCheck, ...] = (
     ),
     SymbolCheck(
         file="app/src/main/java/com/aliothmoon/maameow/data/config/MaaPathConfig.kt",
-        description="MaaPathConfig 外置根目录与 overlayPackFile",
+        description="MaaPathConfig 外置根目录、overlayPackFile 与 overrideTasksFile",
         patterns=(
             r"class\s+MaaPathConfig",
             r"val\s+rootDir\s*:\s*String",
             r"val\s+overlayPackFile\s*:\s*File",
+            r"val\s+overrideTasksFile\s*:\s*File",
+            r"fun\s+ensureOverridesTemplate\(",
         ),
     ),
     SymbolCheck(
@@ -194,7 +196,7 @@ SYMBOL_CHECKS: tuple[SymbolCheck, ...] = (
     ),
     SymbolCheck(
         file="app/src/main/java/com/aliothmoon/maameow/data/preferences/AppSettingsManager.kt",
-        description="AppSettingsManager 运行模式与基础设置",
+        description="AppSettingsManager 运行模式、覆盖开关与基础设置",
         patterns=(
             r"val\s+runMode\s*:\s*StateFlow<RunMode>",
             r"suspend\s+fun\s+setRunMode\(",
@@ -202,6 +204,47 @@ SYMBOL_CHECKS: tuple[SymbolCheck, ...] = (
             r"val\s+updateSource\s*:\s*StateFlow<UpdateSource>",
             r"val\s+muteOnGameLaunch\s*:\s*StateFlow<Boolean>",
             r"suspend\s+fun\s+setMuteOnGameLaunch\(",
+            r"val\s+tasksOverrideEnabled\s*:\s*StateFlow<Boolean>",
+            r"suspend\s+fun\s+setTasksOverrideEnabled\(",
+        ),
+    ),
+    SymbolCheck(
+        file="app/src/main/java/com/aliothmoon/maameow/data/resource/HotUpdateSync.kt",
+        description="HotUpdateSync 活动与任务热更新同步器",
+        patterns=(
+            r"class\s+HotUpdateSync",
+            r"fun\s+refreshAsync\(",
+            r"fun\s+stageActivity\(",
+            r"val\s+revision\s*:\s*StateFlow<Int>",
+            r"val\s+coreRevision\s*:\s*StateFlow<Int>",
+        ),
+    ),
+    SymbolCheck(
+        file="app/src/main/java/com/aliothmoon/maameow/domain/service/MaaResourceLoader.kt",
+        description="MaaResourceLoader 覆写资源失效重装",
+        patterns=(
+            r"class\s+MaaResourceLoader",
+            r"fun\s+invalidate\(",
+        ),
+    ),
+    SymbolCheck(
+        file="app/src/main/java/com/aliothmoon/maameow/domain/models/ClientResourceProfile.kt",
+        description="ClientResourceProfile 客户端元数据档位归一化",
+        patterns=(
+            r"object\s+ClientResourceProfile",
+            r"fun\s+metadataClient\(",
+        ),
+    ),
+    SymbolCheck(
+        file="app/src/main/aidl/com/aliothmoon/maameow/RemoteService.aidl",
+        description="RemoteService 原生后台虚拟屏息屏触控与保活 AIDL",
+        patterns=(
+            r"int\s+startVirtualDisplay\(",
+            r"void\s+touchDown\(",
+            r"void\s+touchMove\(",
+            r"void\s+touchUp\(",
+            r"boolean\s+sendKey\(",
+            r"void\s+setUserActivityKeepAlive\(",
         ),
     ),
     SymbolCheck(

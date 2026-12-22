@@ -335,6 +335,14 @@ def cmd_copilot(args: argparse.Namespace) -> int:
                 body["fileName"] = Path(args.source).name
             if args.client:
                 body["clientType"] = args.client
+            if args.nav_tasks:
+                body["navTasks"] = list(args.nav_tasks)
+            if args.nav_activity:
+                body["navActivity"] = args.nav_activity
+            if args.nav_zone:
+                body["navZone"] = args.nav_zone
+            if args.stage_code:
+                body["stageCode"] = args.stage_code
             res = client.transport.request_json("POST", "/api/v1/ext/copilot/auto", body=body, timeout=60.0)
             return _maybe_wait(client, args, res)
     return 2
@@ -413,33 +421,47 @@ def cmd_screenshot(args: argparse.Namespace) -> int:
 
 
 def cmd_input(args: argparse.Namespace) -> int:
-    from maameow_cli.compat_bridge import _jpeg_size, dispatch_virtual_display_input
+    target = _target_from_args(args)
+    body: dict[str, Any] = {
+        "action": args.input_cmd,
+        "normalized": bool(getattr(args, "normalized", False)),
+    }
+    for k in ("x", "y", "x2", "y2", "key"):
+        v = getattr(args, k, None)
+        if v is not None:
+            body[k] = v
+    if getattr(args, "duration", None) is not None:
+        body["durationMs"] = int(args.duration)
+    with MeowClient(target) as client:
+        res = client.transport.request_json("POST", "/api/v1/input", body=body, timeout=20.0)
+    _emit(res, args.as_json)
+    return 0 if res.get("ok") else 1
 
+
+def cmd_overrides(args: argparse.Namespace) -> int:
     target = _target_from_args(args)
     with MeowClient(target) as client:
-        st = client.status()
-        display_id = int(args.display_id or st.get("backgroundDisplayId") or -1)
-        screen_w, screen_h = 1280, 720
-        if display_id > 0 and getattr(args, "normalized", False):
-            try:
-                screen_w, screen_h = _jpeg_size(client.screenshot())
-            except Exception:
-                pass
-    res = dispatch_virtual_display_input(
-        display_id,
-        action=args.input_cmd,
-        x=getattr(args, "x", None),
-        y=getattr(args, "y", None),
-        x2=getattr(args, "x2", None),
-        y2=getattr(args, "y2", None),
-        duration_ms=getattr(args, "duration", 350),
-        key=getattr(args, "key", None),
-        normalized=bool(getattr(args, "normalized", False)),
-        screen_w=screen_w,
-        screen_h=screen_h,
-    )
+        if args.overrides_cmd == "get":
+            res = client.transport.request_json("GET", "/api/v1/overrides/tasks", timeout=15.0)
+        elif args.overrides_cmd == "merge":
+            tasks = json.loads(args.tasks_json)
+            res = client.transport.request_json(
+                "POST",
+                "/api/v1/overrides/tasks",
+                body={"mode": "merge", "enabled": True, "tasks": tasks},
+                timeout=20.0,
+            )
+        elif args.overrides_cmd == "delete":
+            res = client.transport.request_json(
+                "POST",
+                "/api/v1/overrides/tasks",
+                body={"mode": "merge", "enabled": True, "deleteKeys": list(args.keys)},
+                timeout=20.0,
+            )
+        else:
+            return 2
     _emit(res, args.as_json)
-    return 0
+    return 0 if res.get("ok") else 1
 
 
 def cmd_schedule(args: argparse.Namespace) -> int:
@@ -465,6 +487,9 @@ def cmd_resource(args: argparse.Namespace) -> int:
             res = client.check_resource_update()
         elif args.resource_cmd == "update":
             res = client.download_resource_update(args.source)
+        elif args.resource_cmd == "hot-update":
+            body = {"clientType": args.client} if getattr(args, "client", None) else {}
+            res = client.transport.request_json("POST", "/api/v1/resource/hot-update", body=body, timeout=35.0)
         else:
             return 2
     _emit(res, args.as_json)
@@ -726,6 +751,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cauto.add_argument("--ignore-requirements", action="store_true", help="忽略干员练度要求")
     p_cauto.add_argument("--use-sanity-potion", action="store_true", help="允许使用理智药")
     p_cauto.add_argument("--no-wakeup", action="store_true", help="不前置 StartUp 回主页")
+    p_cauto.add_argument("--nav-task", dest="nav_tasks", action="append", default=[], help="在 Copilot 前通过 MaaCore Custom 执行的原生导航任务名（可多次指定）")
+    p_cauto.add_argument("--nav-activity", default="", help="自动生成息屏原生导航模板：活动名关键词（逗号分隔）")
+    p_cauto.add_argument("--nav-zone", default="", help="自动生成息屏原生导航模板：子分区/EX 入口关键词（逗号分隔）")
+    p_cauto.add_argument("--stage-code", default="", help="目标关卡代号（如 UR-EX-8），用于导航完成检测")
     p_cauto.add_argument("--force", action="store_true")
     p_cauto.add_argument("--wait", action="store_true")
     p_cauto.add_argument("--wait-timeout", type=float, default=3600.0)
@@ -798,6 +827,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ru = res_sub.add_parser("update", help="触发资源更新")
     p_ru.add_argument("--source", default=None, help="GITHUB 或 MIRROR_CHYAN")
     p_ru.set_defaults(func=cmd_resource)
+    p_rhu = res_sub.add_parser("hot-update", help="立刻拉取最新活动关卡与热更 tasks.json")
+    p_rhu.add_argument("--client", default=None)
+    p_rhu.set_defaults(func=cmd_resource)
+
+    # overrides (native MaaCore navigation templates)
+    p_ovr = sub.add_parser("overrides", help="管理 MaaCore 原生任务覆写与息屏导航模板")
+    ovr_sub = p_ovr.add_subparsers(dest="overrides_cmd", required=True)
+    ovr_sub.add_parser("get", help="查看当前覆写任务与开关状态").set_defaults(func=cmd_overrides)
+    p_om = ovr_sub.add_parser("merge", help="合并写入 MaaCore 导航模板 JSON 并热重载")
+    p_om.add_argument("tasks_json", help="JSON 对象字符串")
+    p_om.set_defaults(func=cmd_overrides)
+    p_od = ovr_sub.add_parser("delete", help="删除指定覆写任务键并热重载")
+    p_od.add_argument("keys", nargs="+")
+    p_od.set_defaults(func=cmd_overrides)
 
     # game
     p_game = sub.add_parser("game", help="在后台虚拟屏启动或关闭游戏")

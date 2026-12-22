@@ -203,6 +203,84 @@ def _jpeg_size(data: bytes) -> tuple[int, int]:
     return 1280, 720
 
 
+def build_activity_nav_template(
+    *,
+    activity_names: list[str],
+    zone_names: list[str] | None = None,
+    stage_code: str = "",
+    prefix: str = "CliNav",
+) -> tuple[dict[str, Any], list[str]]:
+    """生成标准 MaaCore 活动/EX 导航模板 JSON，写入 overrides 后由 Custom 任务在息屏下原生执行。"""
+    act_texts = [t.strip() for t in activity_names if t and t.strip()]
+    if not act_texts:
+        raise ValueError("activity_names 不能为空")
+    zone_texts = [t.strip() for t in (zone_names or []) if t and t.strip()]
+    stage_text = (stage_code or "").strip().upper()
+
+    entry_key = f"{prefix}@Begin"
+    home_banner_key = f"{prefix}@HomeBanner"
+    term_banner_key = f"{prefix}@TerminalBanner"
+    enter_zone_key = f"{prefix}@EnterZone"
+    stage_ready_key = f"{prefix}@StageReady"
+
+    tasks: dict[str, Any] = {}
+    after_activity = [stage_ready_key, enter_zone_key] if zone_texts else [stage_ready_key, "Stop"]
+
+    # 入口：优先直接在主界面右上角点活动横幅，或在终端页左下角点活动入口；若目标关卡已可见则直接结束导航
+    begin_next: list[str] = []
+    if stage_text:
+        begin_next.append(stage_ready_key)
+    if zone_texts:
+        begin_next.append(enter_zone_key)
+    begin_next.extend([home_banner_key, term_banner_key])
+
+    tasks[entry_key] = {
+        "doc": "CLI 自动生成的息屏原生导航入口（主界面活动横幅 / 终端入口 -> 活动分区分关）",
+        "algorithm": "JustReturn",
+        "next": begin_next,
+    }
+    tasks[home_banner_key] = {
+        "doc": "主界面右上角活动横幅 OCR 识别点击",
+        "algorithm": "OcrDetect",
+        "action": "ClickSelf",
+        "text": act_texts,
+        "roi": [800, 60, 480, 260],
+        "postDelay": 3500,
+        "maxTimes": 3,
+        "next": after_activity,
+    }
+    tasks[term_banner_key] = {
+        "doc": "终端页左下角活动入口 OCR 识别点击",
+        "algorithm": "OcrDetect",
+        "action": "ClickSelf",
+        "text": act_texts,
+        "roi": [0, 450, 640, 250],
+        "postDelay": 3500,
+        "maxTimes": 3,
+        "next": after_activity,
+    }
+    if zone_texts:
+        tasks[enter_zone_key] = {
+            "doc": "活动主界面子分区/EX 关入口 OCR 识别点击",
+            "algorithm": "OcrDetect",
+            "action": "ClickSelf",
+            "text": zone_texts,
+            "roi": [0, 0, 1280, 720],
+            "postDelay": 2500,
+            "maxTimes": 4,
+            "next": [stage_ready_key, "Stop"] if stage_text else ["Stop"],
+        }
+    if stage_text:
+        tasks[stage_ready_key] = {
+            "doc": "检测到目标关卡名称即完成导航，把控制权交给 Copilot",
+            "algorithm": "OcrDetect",
+            "action": "Stop",
+            "text": [stage_text],
+            "roi": [0, 0, 1280, 720],
+        }
+    return tasks, [entry_key]
+
+
 def dispatch_virtual_display_input(
     display_id: int,
     *,
@@ -217,7 +295,7 @@ def dispatch_virtual_display_input(
     screen_w: int = 1280,
     screen_h: int = 720,
 ) -> dict[str, Any]:
-    """向 MAA-Meow 后台虚拟屏注入原生触控/按键事件（仅操作 display_id，绝不碰用户主屏）。"""
+    """兼容旧版 APK 的坐标校验与命令构造（新版 APK 优先走 App 原生 POST /api/v1/input 息屏通道）。"""
     if display_id <= 0:
         raise ValueError("后台虚拟屏未就绪（backgroundDisplayId <= 0），请先启动游戏或唤醒 MAA")
     act = (action or "").strip().lower()
@@ -263,14 +341,7 @@ def dispatch_virtual_display_input(
         cmd_str = f"input -d {int(display_id)} keyevent {raw_key}"
         detail = {"action": "key", "displayId": display_id, "key": raw_key}
 
-    if not os.path.isdir("/data/data/com.termux"):
-        return {"ok": True, "dryRun": True, "command": cmd_str, "screen": [screen_w, screen_h], **detail}
-
-    proc = subprocess.run(["su", "-c", cmd_str], capture_output=True, timeout=15)
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", "replace").strip() or proc.stdout.decode("utf-8", "replace").strip()
-        raise RuntimeError(f"虚拟屏输入失败: {err or proc.returncode}")
-    return {"ok": True, "command": cmd_str, "screen": [screen_w, screen_h], **detail}
+    return {"ok": True, "dryRun": True, "command": cmd_str, "screen": [screen_w, screen_h], **detail}
 
 
 def _translate_status(v1_status: dict[str, Any]) -> dict[str, Any]:
@@ -469,19 +540,27 @@ def make_compat_server(
             body = self._read_json_body()
             try:
                 if path == "/api/v1/ext/input":
+                    # 优先走 MAA-Meow 原生 POST /api/v1/input（RemoteService.touchDown/Move/Up，息屏 100% 可用）
+                    with MeowClient(target) as client:
+                        try:
+                            res = client.transport.request_json("POST", "/api/v1/input", body=body, timeout=20.0)
+                            return self._send_json(200, res)
+                        except ApiError as api_err:
+                            if api_err.status != 404:
+                                raise
+                    # 仅在本地单测或旧版未升级 APK 时走 dryRun / 提示升级
                     display_id = int(body.get("displayId") or 0)
-                    screen_w, screen_h = 1280, 720
-                    if display_id <= 0:
-                        with MeowClient(target) as client:
-                            st = client.status()
-                            display_id = int(st.get("backgroundDisplayId") or -1)
-                            if display_id > 0 and body.get("normalized"):
-                                try:
-                                    screen_w, screen_h = _jpeg_size(client.screenshot())
-                                except Exception:
-                                    pass
+                    if os.path.isdir("/data/data/com.termux"):
+                        return self._send_json(
+                            501,
+                            {
+                                "ok": False,
+                                "code": "native_input_unsupported",
+                                "error": "当前手机 MAA-Meow APK 尚未包含原生息屏触控接口 /api/v1/input，请先安装新版 CLI APK",
+                            },
+                        )
                     res = dispatch_virtual_display_input(
-                        display_id,
+                        display_id or 1,
                         action=str(body.get("action") or "tap"),
                         x=body.get("x"),
                         y=body.get("y"),
@@ -490,8 +569,6 @@ def make_compat_server(
                         duration_ms=int(body.get("durationMs") or body.get("duration") or 300),
                         key=body.get("key"),
                         normalized=bool(body.get("normalized", False)),
-                        screen_w=screen_w,
-                        screen_h=screen_h,
                     )
                     return self._send_json(200, res)
                 if path == "/api/v1/ext/copilot/fetch_and_save":
@@ -561,26 +638,64 @@ def make_compat_server(
                             startup_params["client_type"] = client_type
                         raw_tasks.append({"type": "StartUp", "params": startup_params})
 
+                    # 支持原生 MaaCore 导航模板（navTasks / navTemplate / navActivity+navZone），全程息屏可用
+                    nav_tasks: list[str] = [
+                        str(x).strip() for x in (body.get("navTasks") or []) if str(x).strip()
+                    ]
+                    nav_template = body.get("navTemplate")
+                    nav_activity = body.get("navActivity")
+                    nav_zone = body.get("navZone")
+                    stage_hint = str(body.get("stageCode") or "").strip()
+
+                    if nav_activity and not nav_template:
+                        act_list = (
+                            [str(x) for x in nav_activity]
+                            if isinstance(nav_activity, list)
+                            else [x.strip() for x in str(nav_activity).split(",") if x.strip()]
+                        )
+                        zone_list = (
+                            [str(x) for x in nav_zone]
+                            if isinstance(nav_zone, list)
+                            else ([x.strip() for x in str(nav_zone).split(",") if x.strip()] if nav_zone else [])
+                        )
+                        gen_tpl, gen_entry = build_activity_nav_template(
+                            activity_names=act_list,
+                            zone_names=zone_list,
+                            stage_code=stage_hint,
+                        )
+                        nav_template = gen_tpl
+                        if not nav_tasks:
+                            nav_tasks = gen_entry
+
                     copilot_list = [
                         {"id": i, "filename": saved_path, "is_raid": is_raid}
                         for i in range(times)
                     ]
-                    raw_tasks.append(
-                        {
-                            "type": "Copilot",
-                            "params": {
-                                "copilot_list": copilot_list,
-                                "formation": formation,
-                                "support_unit_usage": support_usage,
-                                "add_trust": add_trust,
-                                "ignore_requirements": ignore_req,
-                                "loop_times": 1,
-                                "use_sanity_potion": use_potion,
-                            },
-                        }
-                    )
 
                     with MeowClient(target) as client:
+                        if isinstance(nav_template, dict) and nav_template:
+                            client.transport.request_json(
+                                "POST",
+                                "/api/v1/overrides/tasks",
+                                body={"mode": "merge", "enabled": True, "tasks": nav_template},
+                                timeout=20.0,
+                            )
+                        for nt in nav_tasks:
+                            raw_tasks.append({"type": "Custom", "params": {"task_names": [nt]}})
+                        raw_tasks.append(
+                            {
+                                "type": "Copilot",
+                                "params": {
+                                    "copilot_list": copilot_list,
+                                    "formation": formation,
+                                    "support_unit_usage": support_usage,
+                                    "add_trust": add_trust,
+                                    "ignore_requirements": ignore_req,
+                                    "loop_times": 1,
+                                    "use_sanity_potion": use_potion,
+                                },
+                            }
+                        )
                         payload: dict[str, Any] = {"tasks": raw_tasks, "force": force}
                         if client_type:
                             payload["clientType"] = client_type
@@ -593,6 +708,8 @@ def make_compat_server(
                         res["title"] = (data.get("doc") or {}).get("title", "")
                     res["raid"] = is_raid
                     res["times"] = times
+                    if nav_tasks:
+                        res["navTasks"] = nav_tasks
                     return self._send_json(200, res)
                 if path.startswith("/api/v1/"):
                     return self._proxy_v1("POST", path, parsed.query, body)
