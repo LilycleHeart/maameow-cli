@@ -27,30 +27,31 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import timber.log.Timber
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 息屏后台无解锁硬件关屏保活守卫（针对 Android 14/15，特别是 HyperOS API 35）。
  *
- * 根因：
- *   当系统处于深度休眠（mWakefulness=Asleep）时，InputDispatcher 处于 Interactive=false，
- *   Android 15 (API 35 < API 36) 无法对独立显示组单独 wakeDisplay，导致后台虚拟屏 MAA_VD
- *   收不到任何点击/按键事件。
- *
- * 解决机制（完全不解锁用户锁屏密码，物理屏全黑，结束自动回休眠）：
- *   1. 若系统已亮屏且非本守卫接管，完全不介入；
- *   2. 若系统息屏（!isInteractive）：
- *      - 获取 SCREEN_BRIGHT_WAKE_LOCK | ACQUIRE_CAUSES_WAKEUP（60s 分段续租）唤醒系统；
- *      - 若 OEM 拦截后台 WakeLock 唤醒且当前为 ROOT 后端，兜底通过 `su -c input keyevent KEYCODE_WAKEUP` 唤醒；
- *      - 不调用 dismissKeyguard，锁屏保持锁定，保护隐私；
- *      - 系统进入 Interactive=true 后，立刻通过 MAA-Meow 原生 ScreenPowerController.powerOff()
- *        硬件断电关闭物理屏幕面板（SurfaceControl POWER_MODE_OFF + RecoveryJournal 兜底）；
- *   3. 任务期间持续巡检：
- *      - 若检测到用户主动解锁手机（!isKeyguardLocked），立刻亮屏并交还控制权，任务结束不再熄屏；
- *      - 若被锁屏短超时睡回 Asleep，无缝重新唤醒并瞬间硬件关屏；
- *   4. 任务结束回到 IDLE（或单次输入 18s 空闲）后，释放 WakeLock 并调用原生
- *      WakeUnlockEngine.lockAndSleep() 使手机彻底回到深度休眠。
+ * 根因与机制：
+ *   1. 手机处于深度休眠（mWakefulness=Asleep）时，InputDispatcher 为 Interactive=false，
+ *      Android 15 (API 35 < API 36) 无法对独立显示组 MAA_VD 单独 wakeDisplay，导致触控被吞；
+ *   2. 更关键的是：HyperOS 锁屏态会在 7 秒后把后台普通 App 持有的 SCREEN_BRIGHT_WAKE_LOCK
+ *      强制标记为 DISABLED，随后触发 10 秒锁屏超时掉回 DIM / Asleep；
+ *   3. 解决方案（完全不解锁用户锁屏密码，物理面板 0 发光全黑，结束自动回休眠）：
+ *      - ROOT 模式下，在息屏任务期间启动单个极轻量守护进程 [CliRootPowerHelper]（app_process，uid=0），
+ *        直接通过 IPowerManager.wakeUp（小米带跳过距离传感器防误触标识）唤醒系统，并每 3.5 秒调用
+ *        IPowerManager.userActivity(0, uptimeMillis, 0, 0) 持续重置锁屏超时倒计时；
+ *      - 系统进入 Interactive=true 后，立刻调用 MAA-Meow 原生 [ScreenPowerController.powerOff]
+ *        对物理屏幕硬件断电（SurfaceControl POWER_MODE_OFF + RecoveryJournal 兜底）；
+ *        因为 userActivity(0) 不触发 Display OFF->ON 切换，物理面板全程维持 powerMode=Off；
+ *      - 若检测到用户主动解锁手机（!isKeyguardLocked），立刻停止保活、亮屏并交还控制权；
+ *      - 任务结束回到 IDLE（或单次输入 18s 空闲）后，立刻关闭 [CliRootPowerHelper]（stdin EOF 自动退出），
+ *        释放 WakeLock，并调用原生 [WakeUnlockEngine.lockAndSleep] 使手机彻底回到深度休眠。
  */
 internal class CliHeadlessWakeGuard(
     private val context: Context,
@@ -80,6 +81,12 @@ internal class CliHeadlessWakeGuard(
     private var screenWakeLock: PowerManager.WakeLock? = null
 
     @Volatile
+    private var rootHelperProcess: Process? = null
+
+    @Volatile
+    private var rootHelperWriter: BufferedWriter? = null
+
+    @Volatile
     private var keepAliveJob: Job? = null
 
     @Volatile
@@ -94,13 +101,15 @@ internal class CliHeadlessWakeGuard(
 
     fun isManaged(): Boolean = managedSession.get()
 
-    /** 启动一次后台任务前调用：确保 InputDispatcher Interactive=true 且息屏态硬件关屏 */
+    fun isRootKeepAliveRunning(): Boolean = runCatching { rootHelperProcess?.isAlive == true }.getOrDefault(false)
+
+    /** 启动一次后台任务前调用：确保 InputDispatcher Interactive=true 且息屏态硬件关屏长时保活 */
     suspend fun ensureInteractiveForTask(): JsonObject = ensureInteractiveInternal(forTask = true)
 
     /** 单独注入触控/按键前调用：唤醒+硬件关屏，18 秒无后续操作自动睡回休眠 */
     suspend fun ensureInteractiveForInput(): JsonObject = ensureInteractiveInternal(forTask = false)
 
-    /** 若任务最终未能成功启动，立刻收尾恢复息屏，避免遗留 WakeLock */
+    /** 若任务最终未能成功启动，立刻收尾恢复息屏，避免遗留保活进程或 WakeLock */
     fun onTaskStartFailed() {
         scope.launch {
             mutex.withLock {
@@ -133,6 +142,7 @@ internal class CliHeadlessWakeGuard(
                 put("skipped", "foreground_mode")
                 put("interactive", isScreenInteractive())
                 put("keyguardLocked", isKeyguardLocked())
+                put("rootKeepAlive", false)
             }
         }
 
@@ -153,16 +163,22 @@ internal class CliHeadlessWakeGuard(
                     put("interactive", true)
                     put("keyguardLocked", isKeyguardLocked())
                     put("panelOff", false)
+                    put("rootKeepAlive", false)
                 }
             }
 
             managedSession.set(true)
             userUnlockedMidRun.set(false)
 
+            val rootAlive = if (canUseRootWakeFallback()) ensureRootHelperStartedLocked() else false
+
             val wakeResult = if (!wasInteractive) {
-                wakeAndPowerOffPanelLocked()
+                wakeAndPowerOffPanelLocked(rootHelperReady = rootAlive)
             } else {
-                // 已在 CLI 接管态：续租 WakeLock 并确认面板维持断电
+                // 已在 CLI 接管态：刷新主屏 userActivity、续租 WakeLock 并确认面板维持断电
+                if (rootAlive) {
+                    sendRootHelperCommandLocked("poke")
+                }
                 acquireScreenWakeLockLocked()
                 val panelOff = ensurePanelOffLocked()
                 WakeStepResult(interactive = isScreenInteractive(), panelOff = panelOff, method = "reused")
@@ -179,6 +195,7 @@ internal class CliHeadlessWakeGuard(
                 put("interactive", wakeResult.interactive)
                 put("keyguardLocked", isKeyguardLocked())
                 put("panelOff", wakeResult.panelOff)
+                put("rootKeepAlive", isRootKeepAliveRunning())
                 put("method", wakeResult.method)
             }
         }
@@ -190,17 +207,30 @@ internal class CliHeadlessWakeGuard(
         val method: String,
     )
 
-    private suspend fun wakeAndPowerOffPanelLocked(): WakeStepResult {
+    private suspend fun wakeAndPowerOffPanelLocked(rootHelperReady: Boolean): WakeStepResult {
         var method = "wakelock"
-        acquireScreenWakeLockLocked()
+        var interactive = false
 
-        var interactive = pollUntil(timeoutMs = 500L, stepMs = 50L) { isScreenInteractive() }
+        // 优先走 uid=0 的 IPowerManager.wakeUp（小米机型带跳过距离传感器防误触标识，息屏/倒扣均生效）
+        if (rootHelperReady && sendRootHelperCommandLocked("wake")) {
+            method = "root_power_helper"
+            interactive = pollUntil(timeoutMs = 1_000L, stepMs = 50L) { isScreenInteractive() }
+        }
+
+        if (!interactive) {
+            method = "wakelock"
+            acquireScreenWakeLockLocked()
+            interactive = pollUntil(timeoutMs = 500L, stepMs = 50L) { isScreenInteractive() }
+        } else {
+            // 同步抓一份 WakeLock 作为非 Root / 过渡兜底
+            acquireScreenWakeLockLocked()
+        }
+
         if (!interactive && canUseRootWakeFallback()) {
             method = "su_wakeup"
             triggerSuWakeup()
             interactive = pollUntil(timeoutMs = 1_500L, stepMs = 50L) { isScreenInteractive() }
             if (interactive) {
-                // 系统已唤醒后再补抓一次 WakeLock 防止 10s 锁屏超时立刻回睡
                 acquireScreenWakeLockLocked()
             }
         }
@@ -222,23 +252,145 @@ internal class CliHeadlessWakeGuard(
         }
 
         val panelOff = ensurePanelOffLocked()
-        // 锁屏动画可能晚 200~300ms 重刷一次亮度/面板状态，补关一次确保物理全黑
+        if (isRootKeepAliveRunning()) {
+            sendRootHelperCommandLocked("poke")
+        }
+
+        // 锁屏动画可能晚 300~800ms 重刷一次面板状态，补关两次确保物理全黑
+        schedulePostWakePanelOffConfirm(350L)
+        schedulePostWakePanelOffConfirm(950L)
+
+        Timber.i(
+            "CliHeadlessWakeGuard: woke without unlock (method=%s, interactive=%s, keyguardLocked=%s, panelOff=%s, rootKeepAlive=%s)",
+            method,
+            interactive,
+            isKeyguardLocked(),
+            panelOff,
+            isRootKeepAliveRunning(),
+        )
+        return WakeStepResult(interactive = interactive, panelOff = panelOff, method = method)
+    }
+
+    private fun schedulePostWakePanelOffConfirm(delayMs: Long) {
         scope.launch {
-            delay(350L)
+            delay(delayMs)
             mutex.withLock {
                 if (managedSession.get() && !userUnlockedMidRun.get() && isKeyguardLocked() && isScreenInteractive()) {
                     ensurePanelOffLocked()
                 }
             }
         }
-        Timber.i(
-            "CliHeadlessWakeGuard: woke without unlock (method=%s, interactive=%s, keyguardLocked=%s, panelOff=%s)",
-            method,
-            interactive,
-            isKeyguardLocked(),
-            panelOff,
-        )
-        return WakeStepResult(interactive = interactive, panelOff = panelOff, method = method)
+    }
+
+    private suspend fun ensureRootHelperStartedLocked(): Boolean = withContext(Dispatchers.IO) {
+        if (rootHelperProcess?.isAlive == true && rootHelperWriter != null) {
+            return@withContext true
+        }
+        stopRootHelperLocked()
+
+        val apkPath = runCatching { context.applicationInfo.sourceDir }.getOrNull().orEmpty()
+        if (apkPath.isBlank()) {
+            Timber.w("CliHeadlessWakeGuard: sourceDir empty, cannot launch CliRootPowerHelper")
+            return@withContext false
+        }
+        val className = CliRootPowerHelper::class.java.name
+        val escapedApk = apkPath.replace("'", "'\\''")
+        val cmd = "CLASSPATH='$escapedApk' app_process /system/bin $className $ROOT_POKE_INTERVAL_MS"
+
+        runCatching {
+            val proc = ProcessBuilder("su", "-c", cmd)
+                .redirectErrorStream(false)
+                .start()
+            val writer = BufferedWriter(OutputStreamWriter(proc.outputStream))
+            val reader = BufferedReader(InputStreamReader(proc.inputStream))
+
+            // 后台消费 stderr 防止缓冲区满阻塞，同时记录异常日志
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    BufferedReader(InputStreamReader(proc.errorStream)).use { err ->
+                        while (true) {
+                            val line = err.readLine() ?: break
+                            Timber.w("CliRootPowerHelper[err]: %s", line)
+                        }
+                    }
+                }
+            }
+
+            // 等待 READY（最多 2500ms）并持续消费 stdout 防止缓冲区写满阻塞
+            val ready = AtomicBoolean(false)
+            val readyReaderJob = scope.launch(Dispatchers.IO) {
+                runCatching {
+                    reader.use { br ->
+                        while (true) {
+                            val line = br.readLine() ?: break
+                            val trimmed = line.trim()
+                            if (trimmed == "READY") {
+                                ready.set(true)
+                            } else if (trimmed.startsWith("FAIL")) {
+                                Timber.w("CliRootPowerHelper[out]: %s", trimmed)
+                            }
+                        }
+                    }
+                }
+            }
+
+            val ok = pollUntil(timeoutMs = 2_500L, stepMs = 40L) { ready.get() || !proc.isAlive }
+            if (!ok || !ready.get() || !proc.isAlive) {
+                Timber.w("CliHeadlessWakeGuard: CliRootPowerHelper failed to become READY (alive=%s)", proc.isAlive)
+                readyReaderJob.cancel()
+                runCatching { writer.close() }
+                runCatching { proc.destroyForcibly() }
+                return@withContext false
+            }
+
+            rootHelperProcess = proc
+            rootHelperWriter = writer
+            Timber.i("CliHeadlessWakeGuard: CliRootPowerHelper READY (interval=%dms)", ROOT_POKE_INTERVAL_MS)
+            true
+        }.onFailure {
+            Timber.w(it, "CliHeadlessWakeGuard: launch CliRootPowerHelper failed")
+            stopRootHelperLocked()
+        }.getOrDefault(false)
+    }
+
+    private suspend fun sendRootHelperCommandLocked(cmd: String): Boolean = withContext(Dispatchers.IO) {
+        val proc = rootHelperProcess ?: return@withContext false
+        val writer = rootHelperWriter ?: return@withContext false
+        if (!proc.isAlive) {
+            stopRootHelperLocked()
+            return@withContext false
+        }
+        runCatching {
+            writer.write(cmd)
+            writer.newLine()
+            writer.flush()
+            true
+        }.onFailure {
+            Timber.w(it, "CliHeadlessWakeGuard: send '%s' to CliRootPowerHelper failed", cmd)
+            stopRootHelperLocked()
+        }.getOrDefault(false)
+    }
+
+    private fun stopRootHelperLocked() {
+        val writer = rootHelperWriter
+        val proc = rootHelperProcess
+        rootHelperWriter = null
+        rootHelperProcess = null
+        runCatching {
+            writer?.apply {
+                write("quit")
+                newLine()
+                flush()
+                close()
+            }
+        }
+        if (proc != null) {
+            runCatching {
+                if (!proc.waitFor(400L, TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly()
+                }
+            }
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -305,13 +457,14 @@ internal class CliHeadlessWakeGuard(
                 val shouldContinue = mutex.withLock {
                     if (!managedSession.get()) return@withLock false
 
-                    // 用户自己解锁手机了 -> 立刻亮屏交还手机，后续不再自动熄屏
+                    // 用户自己解锁手机了 -> 立刻停止保活并亮屏交还手机，后续不再自动熄屏
                     if (!isKeyguardLocked()) {
                         Timber.i("CliHeadlessWakeGuard: user unlocked device mid-run, yielding screen control")
                         userUnlockedMidRun.set(true)
                         managedSession.set(false)
                         deferredSleepJob?.cancel()
                         deferredSleepJob = null
+                        stopRootHelperLocked()
                         releaseScreenWakeLockLocked()
                         withContext(Dispatchers.IO) {
                             runCatching { RemoteServiceManager.getInstanceOrNull()?.setDisplayPower(true) }
@@ -319,10 +472,13 @@ internal class CliHeadlessWakeGuard(
                         return@withLock false
                     }
 
-                    // 锁屏短超时把系统睡回去时，无缝重新唤醒并硬件关屏
+                    // ROOT 模式下保持 CliRootPowerHelper 存活（每 3.5s 续命 IPowerManager.userActivity(0)）
+                    val rootReady = if (canUseRootWakeFallback()) ensureRootHelperStartedLocked() else false
+
+                    // 极端情况下若系统仍被外部睡回，无缝重醒并硬件关屏
                     if (!isScreenInteractive()) {
                         Timber.i("CliHeadlessWakeGuard: system fell asleep during managed run, re-waking with panel off")
-                        wakeAndPowerOffPanelLocked()
+                        wakeAndPowerOffPanelLocked(rootHelperReady = rootReady)
                         lastRenewMs = SystemClock.elapsedRealtime()
                     } else {
                         val now = SystemClock.elapsedRealtime()
@@ -382,6 +538,7 @@ internal class CliHeadlessWakeGuard(
         keepAliveJob?.cancel()
         keepAliveJob = null
         deferredSleepJob = null
+        stopRootHelperLocked()
         releaseScreenWakeLockLocked()
 
         // 仅在仍处于锁屏态时调用 lockAndSleep，绝不锁掉用户已解锁的桌面
@@ -407,7 +564,8 @@ internal class CliHeadlessWakeGuard(
         const val WAKELOCK_TAG = "MaaMeow:cli_headless_wake"
         const val WAKELOCK_SLICE_MS = 60_000L
         const val WAKELOCK_RENEW_MS = 24_000L
-        const val KEEPALIVE_POLL_MS = 5_000L
+        const val ROOT_POKE_INTERVAL_MS = 3_500L
+        const val KEEPALIVE_POLL_MS = 2_500L
         const val TASK_END_SLEEP_DELAY_MS = 3_000L
         const val INPUT_IDLE_SLEEP_MS = 18_000L
     }

@@ -111,14 +111,14 @@ def read_asst_diagnostics(package_name: str, lines: int = 800) -> dict[str, Any]
 
 
 def parse_asst_diagnostics(text: str) -> dict[str, Any]:
-    """解析 asst.log 尾部文本，提取最近一次 TaskChainStart 之后的失败原因与卡死循环线索。"""
+    """解析 asst.log 尾部文本，提取最近一次 TaskChainStart 之后的失败原因、导航超限与缺干员线索。"""
     all_lines = text.splitlines()
-    # 截取最近一次 TaskChainStart 之后的日志，避免被历史任务干扰
-    start_idx = 0
-    for idx, ln in enumerate(all_lines):
-        if "TaskChainStart" in ln:
-            start_idx = idx
+    # 截取最近一次 TaskChainStart 之后的日志，同时向前多看最近一段（捕获前置 Custom 导航超限）
+    chain_starts = [idx for idx, ln in enumerate(all_lines) if "TaskChainStart" in ln]
+    start_idx = chain_starts[-1] if chain_starts else 0
+    window_start_idx = chain_starts[-2] if len(chain_starts) >= 2 else start_idx
     recent = all_lines[start_idx:]
+    window = all_lines[window_start_idx:]
 
     taskchain = ""
     has_taskchain_error = False
@@ -128,9 +128,22 @@ def parse_asst_diagnostics(text: str) -> dict[str, Any]:
     last_subtask = ""
     subtask_errors: list[str] = []
     failed_recognitions: list[str] = []
+    exceeded_limits: list[str] = []
+    missing_operators: list[str] = []
+    nav_reached_stage = False
     err_lines: list[str] = []
     wrn_lines: list[str] = []
     summary_lines: list[str] = []
+
+    # 扫描近两段任务链里的导航超限与 StageReady 命中状态（避免 StartUp->Custom->Copilot 时丢失 Custom 导航失败线索）
+    for ln in window:
+        if '"what":"ExceededLimit"' in ln or "ExceededLimit" in ln:
+            m_task = re.search(r'"task":"([^"]+)"', ln)
+            tag = m_task.group(1) if m_task else ln[-120:]
+            if tag not in exceeded_limits:
+                exceeded_limits.append(tag)
+        if "CliNav@StageReady" in ln and ("SubTaskStart" in ln or "SubTaskCompleted" in ln):
+            nav_reached_stage = True
 
     for ln in recent:
         if "TaskChainStart" in ln:
@@ -159,11 +172,22 @@ def parse_asst_diagnostics(text: str) -> dict[str, Any]:
             tag = m.group(1) if m else ln[-120:]
             subtask_errors.append(tag)
             summary_lines.append(ln[-180:])
+        elif "OperatorMissing" in ln:
+            m_ops = re.search(r'"operators":\[([^\]]+)\]', ln)
+            if m_ops:
+                for raw_op in m_ops.group(1).split(","):
+                    op_name = raw_op.strip().strip('"').strip("'")
+                    if op_name and op_name not in missing_operators:
+                        missing_operators.append(op_name)
+            summary_lines.append(ln[-180:])
         elif "to_be_recognized" in ln and '"cur_retry":3' in ln:
             m = re.search(r'"to_be_recognized":\[([^\]]+)\]', ln)
             if m:
                 failed_recognitions.append(m.group(1))
         if "[ERR]" in ln:
+            # MaaCore 在 support_unit_usage != Specific(2) 时每次初始化都会打这条无害日志，避免误判成功任务为失败
+            if "set_specific_support_unit" in ln and "SupportUnitUsage::Specific" in ln:
+                continue
             err_lines.append(ln[-220:])
         elif "[WRN]" in ln and "filenum_ctrl" not in ln:
             wrn_lines.append(ln[-200:])
@@ -176,6 +200,9 @@ def parse_asst_diagnostics(text: str) -> dict[str, Any]:
         "noStageTemplate": no_stage_template,
         "stageSwipeCount": stage_swipe_count,
         "lastSubtask": last_subtask,
+        "navReachedStage": nav_reached_stage,
+        "exceededLimits": exceeded_limits[-10:],
+        "missingOperators": missing_operators[-12:],
         "subtaskErrors": subtask_errors[-10:],
         "failedRecognitions": failed_recognitions[-10:],
         "errors": err_lines[-10:],
@@ -264,7 +291,7 @@ def build_activity_nav_template(
         "text": ["终端"],
         "roi": [820, 90, 260, 140],
         "postDelay": 2500,
-        "maxTimes": 4,
+        "maxTimes": 6,
         "next": ([term_activity_key, enter_zone_key, "#self"] if zone_texts else [term_activity_key, "#self"]),
     }
     tasks[term_activity_key] = {
@@ -274,7 +301,7 @@ def build_activity_nav_template(
         "text": act_texts,
         "roi": [40, 460, 480, 200],
         "postDelay": 3500,
-        "maxTimes": 4,
+        "maxTimes": 6,
         "next": after_activity + ["#self"],
     }
     tasks[home_banner_key] = {
@@ -284,7 +311,7 @@ def build_activity_nav_template(
         "text": act_texts,
         "roi": [980, 80, 300, 200],
         "postDelay": 3500,
-        "maxTimes": 2,
+        "maxTimes": 3,
         "next": after_activity + ["#self"],
     }
     if zone_texts:
@@ -295,7 +322,7 @@ def build_activity_nav_template(
             "text": zone_texts,
             "roi": [560, 180, 720, 460],
             "postDelay": 2500,
-            "maxTimes": 4,
+            "maxTimes": 6,
             "next": ([stage_ready_key, "#self", "Stop"] if stage_match_texts else ["#self", "Stop"]),
         }
     if stage_match_texts:

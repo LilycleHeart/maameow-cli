@@ -176,12 +176,17 @@ class CompatBridgeTest(unittest.TestCase):
         from maameow_cli.compat_bridge import parse_asst_diagnostics
 
         diag = parse_asst_diagnostics(
+            'TaskChainStart {"taskchain":"Custom"}\n'
+            'SubTaskExtraInfo {"details":{"task":"CliNav@GoTerminal"},"what":"ExceededLimit"}\n'
+            'TaskChainCompleted {"taskchain":"Custom"}\n'
             'TaskChainStart {"taskchain":"Copilot"}\n'
+            '[ERR] set_specific_support_unit | Current support unit usage is not SupportUnitUsage::Specific\n'
             'No stage template available, using image-based OCR for UR-EX-8\n'
             'SubTaskStart {"details":{"task":"StageNavigationSlowlySwipeLeft"}}\n'
             'SubTaskStart {"details":{"task":"StageNavigationSlowlySwipeLeft"}}\n'
             'SubTaskStart {"details":{"task":"StageNavigationSlowlySwipeLeft"}}\n'
             '{"cur_retry":3,"to_be_recognized":["BattleStartNormal","BattleStartRaid"]}\n'
+            'SubTaskExtraInfo {"details":{"operators":["斩业星熊","炎熔"]},"what":"OperatorMissing"}\n'
             'SubTaskError {"first":["BattleStartAll"]}\n'
             'TaskChainError {"taskchain":"Copilot"}\n'
         )
@@ -190,6 +195,10 @@ class CompatBridgeTest(unittest.TestCase):
         self.assertEqual(diag["stageSwipeCount"], 3)
         self.assertIn("UR-EX-8", diag["noStageTemplate"])
         self.assertTrue(any("BattleStartNormal" in x for x in diag["failedRecognitions"]))
+        self.assertEqual(diag["errors"], [])
+        self.assertIn("CliNav@GoTerminal", diag["exceededLimits"])
+        self.assertEqual(diag["missingOperators"], ["斩业星熊", "炎熔"])
+        self.assertFalse(diag["navReachedStage"])
 
         # 验证 /api/v1/ext/input 走原生 /api/v1/input（RemoteService 息屏通道）
         code, raw = self._req(
