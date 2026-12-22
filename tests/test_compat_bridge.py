@@ -152,7 +152,15 @@ class CompatBridgeTest(unittest.TestCase):
         last_ovr_req = [b for m, p, b in self.state.last_requests if m == "POST" and p == "/api/v1/overrides/tasks"][-1]
         self.assertTrue(last_ovr_req["enabled"])
         self.assertIn("CliNav@Begin", last_ovr_req["tasks"])
+        self.assertIn("CliNav@GoTerminal", last_ovr_req["tasks"])
+        self.assertIn("CliNav@TerminalActivity", last_ovr_req["tasks"])
         self.assertIn("CliNav@EnterZone", last_ovr_req["tasks"])
+        self.assertIn("CliNav@StageReady", last_ovr_req["tasks"])
+        self.assertIn("UR-EX-", last_ovr_req["tasks"]["CliNav@StageReady"]["text"])
+        self.assertLessEqual(
+            last_ovr_req["tasks"]["CliNav@StageReady"]["roi"][1] + last_ovr_req["tasks"]["CliNav@StageReady"]["roi"][3],
+            520,
+        )
         last_raw_req = [b for m, p, b in self.state.last_requests if m == "POST" and p == "/api/v1/raw"][-1]
         self.assertEqual(last_raw_req["tasks"][0]["type"], "StartUp")
         self.assertEqual(last_raw_req["tasks"][1]["type"], "Custom")

@@ -237,14 +237,34 @@ SYMBOL_CHECKS: tuple[SymbolCheck, ...] = (
     ),
     SymbolCheck(
         file="app/src/main/aidl/com/aliothmoon/maameow/RemoteService.aidl",
-        description="RemoteService 原生后台虚拟屏息屏触控与保活 AIDL",
+        description="RemoteService 原生后台虚拟屏息屏触控、硬件关屏与保活 AIDL",
         patterns=(
             r"int\s+startVirtualDisplay\(",
             r"void\s+touchDown\(",
             r"void\s+touchMove\(",
             r"void\s+touchUp\(",
             r"boolean\s+sendKey\(",
+            r"boolean\s+setDisplayPower\(",
+            r"int\s+lockAndSleep\(",
             r"void\s+setUserActivityKeepAlive\(",
+        ),
+    ),
+    SymbolCheck(
+        file="app/src/main/java/com/aliothmoon/maameow/domain/service/ScreenPowerController.kt",
+        description="ScreenPowerController 硬件关屏控制接口",
+        patterns=(
+            r"interface\s+ScreenPowerController",
+            r"enum\s+class\s+Origin",
+            r"\bSCHEDULE\b",
+            r"fun\s+powerOff\(",
+        ),
+    ),
+    SymbolCheck(
+        file="app/src/main/java/com/aliothmoon/maameow/domain/service/WakeUnlockEngine.kt",
+        description="WakeUnlockEngine 任务结束锁屏休眠接口",
+        patterns=(
+            r"class\s+WakeUnlockEngine",
+            r"suspend\s+fun\s+lockAndSleep\(",
         ),
     ),
     SymbolCheck(

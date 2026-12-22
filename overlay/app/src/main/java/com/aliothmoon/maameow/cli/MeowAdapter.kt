@@ -31,6 +31,8 @@ import com.aliothmoon.maameow.domain.service.MaaCompositionService
 import com.aliothmoon.maameow.domain.service.MaaResourceLoader
 import com.aliothmoon.maameow.domain.service.MaaSessionLogger
 import com.aliothmoon.maameow.domain.service.RunLaunchSource
+import com.aliothmoon.maameow.domain.service.ScreenPowerController
+import com.aliothmoon.maameow.domain.service.WakeUnlockEngine
 import com.aliothmoon.maameow.domain.service.resolveStartResultMessage
 import com.aliothmoon.maameow.domain.service.update.UpdateService
 import com.aliothmoon.maameow.domain.state.isIdle
@@ -104,6 +106,17 @@ internal class MeowAdapter(
     private val updateService: UpdateService by lazy { GlobalContext.get().get() }
     private val hotUpdateSync: HotUpdateSync by lazy { GlobalContext.get().get() }
     private val resourceLoader: MaaResourceLoader by lazy { GlobalContext.get().get() }
+    private val screenPowerController: ScreenPowerController by lazy { GlobalContext.get().get() }
+    private val wakeUnlockEngine: WakeUnlockEngine by lazy { GlobalContext.get().get() }
+    private val headlessWakeGuard: CliHeadlessWakeGuard by lazy {
+        CliHeadlessWakeGuard(
+            context = context,
+            appSettingsProvider = { appSettings },
+            compositionServiceProvider = { compositionService },
+            screenPowerProvider = { screenPowerController },
+            wakeUnlockEngineProvider = { wakeUnlockEngine },
+        )
+    }
 
     // ---------------------------------------------------------------- 健康与自检
 
@@ -150,6 +163,9 @@ internal class MeowAdapter(
             put("executionState", compositionService.state.value.name)
             put("activeProfileId", taskChainState.profileId.value)
             put("activeClientType", taskChainState.clientType)
+            put("screenInteractive", headlessWakeGuard.isScreenInteractive())
+            put("keyguardLocked", headlessWakeGuard.isKeyguardLocked())
+            put("headlessWakeManaged", headlessWakeGuard.isManaged())
             put("rootDir", pathConfig.rootDir)
             put("installedClients", installedClients)
         }
@@ -171,6 +187,9 @@ internal class MeowAdapter(
             put("runMode", appSettings.runMode.value.name)
             put("remoteState", remoteStateName(remoteState))
             put("connectedBackend", RemoteServiceManager.connectedBackendOrNull()?.name ?: "")
+            put("screenInteractive", headlessWakeGuard.isScreenInteractive())
+            put("keyguardLocked", headlessWakeGuard.isKeyguardLocked())
+            put("headlessWakeManaged", headlessWakeGuard.isManaged())
             put("backgroundDisplayId", compositionService.backgroundDisplayId.value)
             put("backgroundDisplayPackage", compositionService.backgroundDisplayPackage.value ?: "")
             put("activeProfileId", activeId)
@@ -308,6 +327,7 @@ internal class MeowAdapter(
             launchSource = RunLaunchSource.EXTERNAL,
         )
 
+        val wakeInfo = headlessWakeGuard.ensureInteractiveForTask()
         val result = startTaskChainUseCase(
             chain = targetChain,
             profileRunDurationLimitMinutes = durationLimit,
@@ -325,22 +345,31 @@ internal class MeowAdapter(
                 put("tasks", buildJsonArray {
                     targetChain.filter { it.enabled }.forEach { add(JsonPrimitive(it.name)) }
                 })
+                put("headlessWake", wakeInfo)
                 put("warnings", buildJsonArray { warnings.forEach { add(JsonPrimitive(it)) } })
             }
 
-            is StartTaskChainUseCase.Result.SuccessWithoutCore -> buildJsonObject {
-                put("ok", true)
-                put("started", false)
-                put("sideTaskOnly", true)
-                put("message", result.message?.resolve(context) ?: "旁路任务执行完成")
-                put("warnings", buildJsonArray { warnings.forEach { add(JsonPrimitive(it)) } })
+            is StartTaskChainUseCase.Result.SuccessWithoutCore -> {
+                headlessWakeGuard.onTaskStartFailed()
+                buildJsonObject {
+                    put("ok", true)
+                    put("started", false)
+                    put("sideTaskOnly", true)
+                    put("message", result.message?.resolve(context) ?: "旁路任务执行完成")
+                    put("headlessWake", wakeInfo)
+                    put("warnings", buildJsonArray { warnings.forEach { add(JsonPrimitive(it)) } })
+                }
             }
 
-            is StartTaskChainUseCase.Result.Failed -> buildJsonObject {
-                put("ok", false)
-                put("code", result.executionResult.name.lowercase())
-                put("error", result.message.resolve(context))
-                put("warnings", buildJsonArray { warnings.forEach { add(JsonPrimitive(it)) } })
+            is StartTaskChainUseCase.Result.Failed -> {
+                headlessWakeGuard.onTaskStartFailed()
+                buildJsonObject {
+                    put("ok", false)
+                    put("code", result.executionResult.name.lowercase())
+                    put("error", result.message.resolve(context))
+                    put("headlessWake", wakeInfo)
+                    put("warnings", buildJsonArray { warnings.forEach { add(JsonPrimitive(it)) } })
+                }
             }
         }
     }
@@ -389,9 +418,17 @@ internal class MeowAdapter(
                 ?: taskChainState.clientType,
         )
 
+        val wakeInfo = headlessWakeGuard.ensureInteractiveForTask()
         compositionService.prepareResources(clientType, awaitHotUpdate = false)
         val startResult = compositionService.startCopilot(maaTasks, clientType)
-        return encodeStartResult(startResult, clientType, maaTasks.map { it.type.value })
+        if (startResult !is MaaCompositionService.StartResult.Success) {
+            headlessWakeGuard.onTaskStartFailed()
+        }
+        val baseResp = encodeStartResult(startResult, clientType, maaTasks.map { it.type.value })
+        return buildJsonObject {
+            for ((k, v) in baseResp) put(k, v)
+            put("headlessWake", wakeInfo)
+        }
     }
 
     override suspend fun stop(closeGame: Boolean): JsonObject {
@@ -399,6 +436,7 @@ internal class MeowAdapter(
         if (closeGame) {
             compositionService.stopVirtualDisplay()
         }
+        headlessWakeGuard.onStopRequested()
         return buildJsonObject {
             put("ok", stopResult is MaaCompositionService.StopResult.Success)
             put("result", if (stopResult is MaaCompositionService.StopResult.Success) "STOPPED" else "STOP_FAILED")
@@ -664,6 +702,7 @@ internal class MeowAdapter(
                 ?: taskChainState.clientType,
         )
 
+        val wakeInfo = headlessWakeGuard.ensureInteractiveForTask()
         val taskParams = copilotManager.buildSingleTask(
             taskType = taskType,
             filePath = savedPath,
@@ -671,9 +710,13 @@ internal class MeowAdapter(
         )
         compositionService.prepareResources(clientType, awaitHotUpdate = false)
         val startResult = compositionService.startCopilot(listOf(taskParams), clientType)
+        if (startResult !is MaaCompositionService.StartResult.Success) {
+            headlessWakeGuard.onTaskStartFailed()
+        }
         val baseResp = encodeStartResult(startResult, clientType, listOf(taskType.value))
         return buildJsonObject {
             for ((k, v) in baseResp) put(k, v)
+            put("headlessWake", wakeInfo)
             put("stageName", taskData.stageName)
             put("title", taskData.doc.title)
             put("savedPath", savedPath)
@@ -1012,6 +1055,7 @@ internal class MeowAdapter(
             return scaled.roundToInt().coerceIn(0, limit - 1)
         }
 
+        val wakeInfo = headlessWakeGuard.ensureInteractiveForInput()
         val displayId = withContext(Dispatchers.IO) {
             val cur = compositionService.backgroundDisplayId.value
             if (cur > 0) {
@@ -1045,6 +1089,7 @@ internal class MeowAdapter(
                         put("displayId", displayId)
                         put("x", px)
                         put("y", py)
+                        put("headlessWake", wakeInfo)
                     }
                 }
 
@@ -1078,6 +1123,7 @@ internal class MeowAdapter(
                         put("x2", x2)
                         put("y2", y2)
                         put("durationMs", durationMs)
+                        put("headlessWake", wakeInfo)
                     }
                 }
 
@@ -1093,6 +1139,7 @@ internal class MeowAdapter(
                         put("displayId", displayId)
                         put("key", rawKey)
                         put("keyCode", keyCode)
+                        put("headlessWake", wakeInfo)
                     }
                 }
 

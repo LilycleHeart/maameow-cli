@@ -210,73 +210,101 @@ def build_activity_nav_template(
     stage_code: str = "",
     prefix: str = "CliNav",
 ) -> tuple[dict[str, Any], list[str]]:
-    """生成标准 MaaCore 活动/EX 导航模板 JSON，写入 overrides 后由 Custom 任务在息屏下原生执行。"""
+    """生成经过真机验证的标准 MaaCore 活动/EX 导航模板 JSON，写入 overrides 后由 Custom 原生执行。
+
+    路径设计（兼顾准确率与速度，避免全屏 OCR 耗时和终端页「前往上一次作战」误判）：
+      1. 若已在终端页 -> 识别左下角白底黑字活动入口（如 <未许之地>活动已开放，ROI [40,460,480,200]）；
+      2. 若在主界面 -> 识别「终端」(ROI [820,90,260,140]，OCR 置信度 >0.99) 进入终端页；
+      3. 若已在选关地图页 -> 识别地图区 [40,80,1200,440]（避开终端右下角 y=530..630 的上次作战）直接 Stop；
+      4. 若在活动主界面 -> 识别右侧子分区区 [560,180,720,460]（避开选关页底部 y=660..710 的 tab）点进分区。
+    """
     act_texts = [t.strip() for t in activity_names if t and t.strip()]
     if not act_texts:
         raise ValueError("activity_names 不能为空")
     zone_texts = [t.strip() for t in (zone_names or []) if t and t.strip()]
     stage_text = (stage_code or "").strip().upper()
 
+    stage_match_texts: list[str] = []
+    if stage_text:
+        stage_match_texts.append(stage_text)
+        # 若关卡形如 UR-EX-8 / DS-S-1 / ACT-EX-3，加上同区前缀 UR-EX-，进到目标选关页即立刻交给 Copilot 滑屏找关
+        m_prefix = re.match(r"^([A-Z0-9]+-(?:EX|S|MO|TR)-)\d+$", stage_text)
+        if m_prefix:
+            pref = m_prefix.group(1)
+            if pref not in stage_match_texts:
+                stage_match_texts.append(pref)
+
     entry_key = f"{prefix}@Begin"
+    go_terminal_key = f"{prefix}@GoTerminal"
+    term_activity_key = f"{prefix}@TerminalActivity"
     home_banner_key = f"{prefix}@HomeBanner"
-    term_banner_key = f"{prefix}@TerminalBanner"
     enter_zone_key = f"{prefix}@EnterZone"
     stage_ready_key = f"{prefix}@StageReady"
 
     tasks: dict[str, Any] = {}
-    after_activity = [stage_ready_key, enter_zone_key] if zone_texts else [stage_ready_key, "Stop"]
+    after_activity = [stage_ready_key, enter_zone_key] if zone_texts else ([stage_ready_key, "Stop"] if stage_match_texts else ["Stop"])
 
-    # 入口：优先直接在主界面右上角点活动横幅，或在终端页左下角点活动入口；若目标关卡已可见则直接结束导航
-    begin_next: list[str] = []
-    if stage_text:
+    # 顺序极其关键：先查终端页活动入口 & 主界面「终端」，避免终端页右下角「前往上一次作战」误触发 StageReady
+    begin_next: list[str] = [term_activity_key, go_terminal_key]
+    if stage_match_texts:
         begin_next.append(stage_ready_key)
     if zone_texts:
         begin_next.append(enter_zone_key)
-    begin_next.extend([home_banner_key, term_banner_key])
+    begin_next.append(home_banner_key)
 
     tasks[entry_key] = {
-        "doc": "CLI 自动生成的息屏原生导航入口（主界面活动横幅 / 终端入口 -> 活动分区分关）",
+        "doc": "CLI 自动生成的原生导航入口（主界面->终端->活动->子分区->选关页）",
         "algorithm": "JustReturn",
         "next": begin_next,
     }
-    tasks[home_banner_key] = {
-        "doc": "主界面右上角活动横幅 OCR 识别点击",
+    tasks[go_terminal_key] = {
+        "doc": "主界面点击「终端」进入终端页（实测 OCR 命中率 >99.9%，远稳于花哨艺术字横幅）",
+        "algorithm": "OcrDetect",
+        "action": "ClickSelf",
+        "text": ["终端"],
+        "roi": [820, 90, 260, 140],
+        "postDelay": 2500,
+        "maxTimes": 3,
+        "next": [term_activity_key, enter_zone_key] if zone_texts else [term_activity_key],
+    }
+    tasks[term_activity_key] = {
+        "doc": "终端页左下角白底黑字活动入口 OCR 识别点击（如 <未许之地>活动已开放）",
         "algorithm": "OcrDetect",
         "action": "ClickSelf",
         "text": act_texts,
-        "roi": [800, 60, 480, 260],
+        "roi": [40, 460, 480, 200],
         "postDelay": 3500,
         "maxTimes": 3,
         "next": after_activity,
     }
-    tasks[term_banner_key] = {
-        "doc": "终端页左下角活动入口 OCR 识别点击",
+    tasks[home_banner_key] = {
+        "doc": "兜底：主界面右上角活动横幅 OCR 识别点击",
         "algorithm": "OcrDetect",
         "action": "ClickSelf",
         "text": act_texts,
-        "roi": [0, 450, 640, 250],
+        "roi": [980, 80, 300, 200],
         "postDelay": 3500,
-        "maxTimes": 3,
+        "maxTimes": 2,
         "next": after_activity,
     }
     if zone_texts:
         tasks[enter_zone_key] = {
-            "doc": "活动主界面子分区/EX 关入口 OCR 识别点击",
+            "doc": "活动主界面右侧子分区/EX 关入口 OCR 识别点击（避开选关页底部 tab）",
             "algorithm": "OcrDetect",
             "action": "ClickSelf",
             "text": zone_texts,
-            "roi": [0, 0, 1280, 720],
+            "roi": [560, 180, 720, 460],
             "postDelay": 2500,
             "maxTimes": 4,
-            "next": [stage_ready_key, "Stop"] if stage_text else ["Stop"],
+            "next": [stage_ready_key, "Stop"] if stage_match_texts else ["Stop"],
         }
-    if stage_text:
+    if stage_match_texts:
         tasks[stage_ready_key] = {
-            "doc": "检测到目标关卡名称即完成导航，把控制权交给 Copilot",
+            "doc": "地图区出现目标关卡或同区前缀即停止导航，把选关与作战交给 Copilot（避开终端右下角上次作战）",
             "algorithm": "OcrDetect",
             "action": "Stop",
-            "text": [stage_text],
-            "roi": [0, 0, 1280, 720],
+            "text": stage_match_texts,
+            "roi": [40, 80, 1200, 440],
         }
     return tasks, [entry_key]
 

@@ -36,6 +36,11 @@ def fmt_status(d: dict[str, Any]) -> str:
         f"模式/提权: {d.get('runMode', '?')} | {d.get('remoteState', '?')}",
         f"当前配置 : {d.get('activeProfileName') or '(无)'} [{d.get('activeProfileId', '')}] | 客户端: {d.get('clientType', '?')}",
     ]
+    if "screenInteractive" in d:
+        scr = "亮屏/可交互" if d.get("screenInteractive") else "息屏/休眠"
+        lock = "已锁屏" if d.get("keyguardLocked") else "未锁屏"
+        managed = " (CLI硬件关屏保活中)" if d.get("headlessWakeManaged") else ""
+        lines.append(f"屏幕状态 : {scr} | {lock}{managed}")
     vd = d.get("backgroundDisplayId", -1)
     if vd and vd > 0:
         lines.append(f"虚拟屏   : displayId={vd} ({d.get('backgroundDisplayPackage') or '未知包名'})")
@@ -76,6 +81,20 @@ def fmt_capabilities(d: dict[str, Any], detail_type: str | None = None) -> str:
                 match = t
                 break
         if not match:
+            raw_match = None
+            for r in d.get("rawTaskTypes") or []:
+                if key in (str(r.get("value", "")).lower(), str(r.get("enum", "")).lower()):
+                    raw_match = r
+                    break
+            if raw_match:
+                val = raw_match.get("value")
+                hint = (
+                    "提示：抄作业请优先用 `meow copilot auto <prts://id> --raid --nav-activity <活动> --nav-zone <分区> --stage-code <关卡>`，"
+                    "或通过 `meow raw Copilot '{...}'` 传底层参数。"
+                    if str(val).lower() == "copilot"
+                    else f"提示：这是底层 MaaCore 任务类型，请使用 `meow raw {val} '<json>'` 调用。"
+                )
+                return f"原生 MaaTaskType: {val} (enum={raw_match.get('enum')})\n{hint}"
             return f"未找到任务类型: {detail_type}"
         lines = [
             f"任务类型: {match.get('type')} ({match.get('displayName')})",

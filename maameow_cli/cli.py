@@ -285,13 +285,26 @@ def cmd_copilot(args: argparse.Namespace) -> int:
     with MeowClient(target) as client:
         action = args.copilot_cmd
         if action == "search":
+            kw = args.keyword or ""
+            lvl = args.level or ""
+            # 兼容只传位置参数为关卡代号（如 UR-EX-8）且传了 --raid 的习惯用法
+            if getattr(args, "raid", False) and not lvl and kw:
+                lvl, kw = kw, ""
             res = client.search_copilot(
-                keyword=args.keyword or "",
-                level=args.level or "",
+                keyword=kw,
+                level=lvl,
                 operator=args.operator or "",
                 page=args.page,
                 limit=args.limit,
             )
+            if getattr(args, "raid", False) and isinstance(res.get("items"), list):
+                items = res["items"]
+                raid_items = [
+                    it for it in items
+                    if any(w in (str(it.get("title") or "") + " " + str(it.get("stageName") or "")) for w in ("突袭", "难", "EX", "通用", "均可"))
+                ]
+                if raid_items:
+                    res = dict(res, items=raid_items)
             _emit(res, args.as_json, fmt_copilot_search)
             return 0
         if action == "inspect":
@@ -719,6 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_csearch.add_argument("keyword", nargs="?", default="", help="标题/说明关键词")
     p_csearch.add_argument("--level", default="", help="关卡关键词")
     p_csearch.add_argument("--operator", default="", help="包含干员")
+    p_csearch.add_argument("--raid", action="store_true", help="优先筛选突袭/通用作业")
     p_csearch.add_argument("--page", type=int, default=1)
     p_csearch.add_argument("--limit", type=int, default=15)
     p_csearch.set_defaults(func=cmd_copilot)

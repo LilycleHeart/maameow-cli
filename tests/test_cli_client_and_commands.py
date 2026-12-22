@@ -370,6 +370,14 @@ class CliEndToEndTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("stage1", out)
 
+        rc, out, _ = self._run_cli(["caps", "Custom"])
+        self.assertEqual(rc, 0)
+        self.assertIn("原生 MaaTaskType", out)
+
+        rc, out, _ = self._run_cli(["copilot", "search", "12-17", "--raid", "--limit", "10"])
+        self.assertEqual(rc, 0)
+        self.assertIn("prts://12345", out)
+
         rc, out, _ = self._run_cli(["--json", "caps"])
         self.assertEqual(rc, 0)
         parsed = json.loads(out)
