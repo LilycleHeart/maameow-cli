@@ -7,26 +7,31 @@ import android.os.SystemClock;
 import androidx.annotation.Keep;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Locale;
+import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 极轻量 Root 电源保活守护入口（由 CliHeadlessWakeGuard 通过 app_process 启动，运行于 uid=0）。
+ * 极轻量 Root 电源与息屏满帧守护入口（由 CliHeadlessWakeGuard 通过 app_process 启动，运行于 uid=0）。
  *
- * 根因：
- *   Android 15 / HyperOS 在锁屏态会在 7 秒后把后台普通 App（非 Top Activity）持有的
- *   SCREEN_BRIGHT_WAKE_LOCK 强制标为 DISABLED，导致 10 秒锁屏超时后系统掉入 DIM / Asleep，
- *   InputDispatcher 进入 Interactive=false，后台虚拟屏 MAA_VD 的触控与滑屏被吞。
- *
- * 机制（完全不依赖上游内部类，仅反射标准 Android Framework IPowerManager）：
- *   1. 在 uid=0 下每 intervalMs（默认 3500ms）调用 IPowerManager.userActivity(0, uptimeMillis, 0, 0)，
- *      持续重置主屏电源组计时器，保持 mWakefulness=Awake 与 InputDispatcher Interactive=true，
+ * 核心能力（完全不依赖上游内部类，仅反射标准 Android Framework IPowerManager）：
+ *   1. 长时防息屏失活：在 uid=0 下每 intervalMs（默认 3500ms）调用
+ *      IPowerManager.userActivity(0, uptimeMillis, 0, 0)，持续重置 HyperOS 10 秒锁屏超时，
  *      同时不触发 Display OFF->ON 切换，配合 SurfaceControl POWER_MODE_OFF 维持物理屏幕全黑；
- *   2. 支持 stdin 命令：wake（支持小米跳过距离传感器白名单唤醒）/ poke / quit；
- *   3. 监听 stdin EOF（父进程退出或主动关闭写端）瞬间自动退出，绝不残留孤儿进程。
+ *   2. 息屏满帧护航（解决高刷屏硬件断电时虚拟屏帧率腰斩到 30 FPS 的问题）：
+ *      高刷（120Hz）小米机型在硬件断电（powerMode=Off）时 SurfaceFlinger 退回 60Hz SyntheticVSync，
+ *      但仍按 120Hz->60Hz 的 2:1 分频送帧导致 60Hz 游戏掉到 30 FPS。
+ *      收到 "fps60" 后，将原 miui_refresh_rate 持久化备份至临时文件并临时切为 60，虚拟屏游戏立刻回满 60 FPS；
+ *      收到 "restore_rr" / "quit" / stdin EOF / JVM 关闭钩子时自动还原原刷新率并删备份，绝不留脏状态；
+ *   3. 支持 stdin 命令：wake（小米带跳过距离传感器白名单）/ poke / fps60 / restore_rr / quit；
+ *   4. 监听 stdin EOF（父进程退出或主动关闭写端）瞬间还原刷新率并自毁，绝不残留孤儿进程。
  */
 @Keep
 public final class CliRootPowerHelper {
@@ -41,6 +46,10 @@ public final class CliRootPowerHelper {
     private static final String XIAOMI_SKIP_PROXIMITY_DETAILS = "android.policy:FINGERPRINT";
     private static final String DEFAULT_WAKE_DETAILS = "maameow:cli_wake";
 
+    private static final File RR_BACKUP_FILE = new File("/data/local/tmp/maameow_cli_rr_backup.properties");
+    private static final String KEY_MIUI_RR = "miui_refresh_rate";
+    private static final String KEY_USER_RR = "user_refresh_rate";
+
     private final Object powerManager;
     private final Method userActivityMethod;
     private final boolean userActivityHasDisplayId;
@@ -48,6 +57,11 @@ public final class CliRootPowerHelper {
     private final boolean isInteractiveHasDisplayId;
     private final Method wakeUpMethod;
     private final int wakeUpStyle; // 0: (long,int,String,String), 1: (long,String,String), 2: (long)
+
+    private final Object rrLock = new Object();
+    private volatile boolean refreshRateOverridden = false;
+    private String savedMiuiRr = null;
+    private String savedUserRr = null;
 
     private CliRootPowerHelper(Object powerManager) throws ReflectiveOperationException {
         this.powerManager = powerManager;
@@ -144,6 +158,153 @@ public final class CliRootPowerHelper {
         return m.contains("xiaomi") || b.contains("xiaomi") || b.contains("redmi") || b.contains("poco");
     }
 
+    private static String execReadLine(String... cmd) {
+        Process p = null;
+        try {
+            p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            StringBuilder out = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (out.length() == 0) {
+                        out.append(line.trim());
+                    }
+                }
+            }
+            if (!p.waitFor(3, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return null;
+            }
+            return out.toString();
+        } catch (Throwable t) {
+            System.err.println("ERR exec: " + t);
+            return null;
+        } finally {
+            if (p != null) {
+                try {
+                    p.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static int parsePositiveInt(String raw) {
+        if (raw == null) return -1;
+        String s = raw.trim();
+        if (s.isEmpty() || "null".equalsIgnoreCase(s)) return -1;
+        try {
+            return (int) Math.round(Double.parseDouble(s));
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
+    private static Properties readBackupFile() {
+        if (!RR_BACKUP_FILE.isFile()) return null;
+        Properties props = new Properties();
+        try (FileInputStream fis = new FileInputStream(RR_BACKUP_FILE)) {
+            props.load(fis);
+            return props;
+        } catch (Throwable t) {
+            System.err.println("ERR readBackup: " + t);
+            return null;
+        }
+    }
+
+    private static void writeBackupFile(String miuiRr, String userRr) {
+        Properties props = new Properties();
+        if (miuiRr != null) props.setProperty(KEY_MIUI_RR, miuiRr);
+        if (userRr != null) props.setProperty(KEY_USER_RR, userRr);
+        try (FileOutputStream fos = new FileOutputStream(RR_BACKUP_FILE)) {
+            props.store(fos, "maameow-cli temporary refresh rate backup");
+        } catch (Throwable t) {
+            System.err.println("ERR writeBackup: " + t);
+        }
+    }
+
+    private static void deleteBackupFile() {
+        try {
+            if (RR_BACKUP_FILE.exists()) {
+                RR_BACKUP_FILE.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 息屏硬件断电期间将小米高刷主屏临时切为 60Hz，避免 120Hz->60Hz SyntheticVSync 2:1 分频导致虚拟屏游戏掉至 30 FPS。
+     * 若本就是 60Hz 或非小米设备则跳过；重复调用不会覆盖原始备份值。
+     */
+    private boolean enableRefreshRate60() {
+        if (!isXiaomiDevice()) return false;
+        synchronized (rrLock) {
+            // 若已有上次异常退出留下的备份文件，沿用其原值，绝不把原值覆盖成 60
+            Properties existing = readBackupFile();
+            if (savedMiuiRr == null && existing != null) {
+                savedMiuiRr = existing.getProperty(KEY_MIUI_RR);
+                savedUserRr = existing.getProperty(KEY_USER_RR);
+            }
+            if (savedMiuiRr == null) {
+                String curMiui = execReadLine("settings", "get", "secure", KEY_MIUI_RR);
+                String curUser = execReadLine("settings", "get", "system", KEY_USER_RR);
+                int miuiHz = parsePositiveInt(curMiui);
+                int userHz = parsePositiveInt(curUser);
+                if (miuiHz <= 60 && userHz <= 60) {
+                    return false;
+                }
+                savedMiuiRr = (curMiui != null ? curMiui.trim() : "");
+                savedUserRr = (curUser != null ? curUser.trim() : "");
+                writeBackupFile(savedMiuiRr, savedUserRr);
+            }
+
+            boolean applied = false;
+            if (parsePositiveInt(savedMiuiRr) > 60) {
+                execReadLine("settings", "put", "secure", KEY_MIUI_RR, "60");
+                applied = true;
+            }
+            if (parsePositiveInt(savedUserRr) > 60) {
+                execReadLine("settings", "put", "system", KEY_USER_RR, "60");
+                applied = true;
+            }
+            if (applied) {
+                refreshRateOverridden = true;
+            }
+            return applied;
+        }
+    }
+
+    /** 恢复原始刷新率并清理持久化备份（幂等，在正常退出、用户解锁、父进程崩溃 EOF 与 JVM ShutdownHook 均会调用）。 */
+    private void restoreRefreshRate() {
+        synchronized (rrLock) {
+            String origMiui = savedMiuiRr;
+            String origUser = savedUserRr;
+            if (origMiui == null && origUser == null) {
+                Properties backup = readBackupFile();
+                if (backup != null) {
+                    origMiui = backup.getProperty(KEY_MIUI_RR);
+                    origUser = backup.getProperty(KEY_USER_RR);
+                }
+            }
+            if (!refreshRateOverridden && origMiui == null && origUser == null) {
+                return;
+            }
+            try {
+                if (parsePositiveInt(origMiui) > 60) {
+                    execReadLine("settings", "put", "secure", KEY_MIUI_RR, origMiui.trim());
+                }
+                if (parsePositiveInt(origUser) > 60) {
+                    execReadLine("settings", "put", "system", KEY_USER_RR, origUser.trim());
+                }
+            } finally {
+                refreshRateOverridden = false;
+                savedMiuiRr = null;
+                savedUserRr = null;
+                deleteBackupFile();
+            }
+        }
+    }
+
     private boolean isPrimaryInteractive() {
         if (isInteractiveMethod == null) return true;
         try {
@@ -209,6 +370,27 @@ public final class CliRootPowerHelper {
 
     @Keep
     public static void main(String[] args) {
+        // 支持一次性恢复调用：CliRootPowerHelper --restore-only（用于开机或异常崩溃兜底）
+        if (args != null && args.length > 0 && "--restore-only".equals(args[0].trim())) {
+            try {
+                Properties backup = readBackupFile();
+                if (backup != null) {
+                    String origMiui = backup.getProperty(KEY_MIUI_RR);
+                    String origUser = backup.getProperty(KEY_USER_RR);
+                    if (parsePositiveInt(origMiui) > 60) {
+                        execReadLine("settings", "put", "secure", KEY_MIUI_RR, origMiui.trim());
+                    }
+                    if (parsePositiveInt(origUser) > 60) {
+                        execReadLine("settings", "put", "system", KEY_USER_RR, origUser.trim());
+                    }
+                    deleteBackupFile();
+                }
+            } catch (Throwable ignored) {
+            }
+            System.exit(0);
+            return;
+        }
+
         long intervalMs = DEFAULT_INTERVAL_MS;
         if (args != null && args.length > 0) {
             try {
@@ -227,16 +409,21 @@ public final class CliRootPowerHelper {
             return;
         }
 
+        Runtime.getRuntime().addShutdownHook(new Thread(helper::restoreRefreshRate, "cli-rr-restore-hook"));
+
         final AtomicBoolean running = new AtomicBoolean(true);
         final Thread mainThread = Thread.currentThread();
 
-        // 监听父进程 stdin：收到命令即时响应；收到 EOF（父进程退出或关闭管道）立刻自毁
+        // 监听父进程 stdin：收到命令即时响应；收到 EOF（父进程退出或关闭管道）立刻还原刷新率并自毁
         Thread cmdThread = new Thread(() -> {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in))) {
                 String line;
                 while (running.get() && (line = reader.readLine()) != null) {
                     String cmd = line.trim().toLowerCase(Locale.ROOT);
                     if ("quit".equals(cmd) || "stop".equals(cmd)) {
+                        helper.restoreRefreshRate();
+                        System.out.println("OK quit");
+                        System.out.flush();
                         break;
                     } else if ("poke".equals(cmd)) {
                         boolean ok = helper.pokePrimary();
@@ -249,10 +436,19 @@ public final class CliRootPowerHelper {
                         }
                         System.out.println(ok ? "OK wake" : "FAIL wake");
                         System.out.flush();
+                    } else if ("fps60".equals(cmd)) {
+                        boolean ok = helper.enableRefreshRate60();
+                        System.out.println(ok ? "OK fps60" : "SKIP fps60");
+                        System.out.flush();
+                    } else if ("restore_rr".equals(cmd)) {
+                        helper.restoreRefreshRate();
+                        System.out.println("OK restore_rr");
+                        System.out.flush();
                     }
                 }
             } catch (Throwable ignored) {
             } finally {
+                helper.restoreRefreshRate();
                 running.set(false);
                 mainThread.interrupt();
             }
@@ -264,17 +460,21 @@ public final class CliRootPowerHelper {
         System.out.flush();
 
         long deadline = SystemClock.elapsedRealtime() + MAX_LIFETIME_MS;
-        while (running.get() && SystemClock.elapsedRealtime() < deadline) {
-            if (helper.isPrimaryInteractive()) {
-                helper.pokePrimary();
-            }
-            try {
-                Thread.sleep(intervalMs);
-            } catch (InterruptedException e) {
-                if (!running.get()) {
-                    break;
+        try {
+            while (running.get() && SystemClock.elapsedRealtime() < deadline) {
+                if (helper.isPrimaryInteractive()) {
+                    helper.pokePrimary();
+                }
+                try {
+                    Thread.sleep(intervalMs);
+                } catch (InterruptedException e) {
+                    if (!running.get()) {
+                        break;
+                    }
                 }
             }
+        } finally {
+            helper.restoreRefreshRate();
         }
         System.exit(0);
     }

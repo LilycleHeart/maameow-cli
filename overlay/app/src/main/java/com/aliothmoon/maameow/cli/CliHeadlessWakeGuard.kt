@@ -87,6 +87,12 @@ internal class CliHeadlessWakeGuard(
     private var rootHelperWriter: BufferedWriter? = null
 
     @Volatile
+    private var refreshRate60Active = false
+
+    @Volatile
+    private var refreshRate60Resolved = false
+
+    @Volatile
     private var keepAliveJob: Job? = null
 
     @Volatile
@@ -102,6 +108,8 @@ internal class CliHeadlessWakeGuard(
     fun isManaged(): Boolean = managedSession.get()
 
     fun isRootKeepAliveRunning(): Boolean = runCatching { rootHelperProcess?.isAlive == true }.getOrDefault(false)
+
+    fun isRefreshRate60Active(): Boolean = refreshRate60Active && isRootKeepAliveRunning()
 
     /** 启动一次后台任务前调用：确保 InputDispatcher Interactive=true 且息屏态硬件关屏长时保活 */
     suspend fun ensureInteractiveForTask(): JsonObject = ensureInteractiveInternal(forTask = true)
@@ -184,6 +192,13 @@ internal class CliHeadlessWakeGuard(
                 WakeStepResult(interactive = isScreenInteractive(), panelOff = panelOff, method = "reused")
             }
 
+            // 息屏硬件断电下临时将小米高刷主屏切至 60Hz，防止 SyntheticVSync 2:1 分频把虚拟屏游戏压到 30 FPS
+            if (rootAlive && wakeResult.panelOff && isKeyguardLocked()) {
+                sendRootHelperCommandLocked("fps60")
+                // 等 helper 异步回传 OK fps60 / SKIP fps60（最多 800ms，通常 <120ms）
+                pollUntil(timeoutMs = 800L, stepMs = 40L) { refreshRate60Resolved }
+            }
+
             startKeepAliveLoopLocked()
             if (!forTask && !taskActive && compositionServiceProvider().state.value.isIdle) {
                 scheduleDeferredSleepLocked(delayMs = INPUT_IDLE_SLEEP_MS, reason = "input_idle")
@@ -196,6 +211,7 @@ internal class CliHeadlessWakeGuard(
                 put("keyguardLocked", isKeyguardLocked())
                 put("panelOff", wakeResult.panelOff)
                 put("rootKeepAlive", isRootKeepAliveRunning())
+                put("refreshRate60Active", isRefreshRate60Active())
                 put("method", wakeResult.method)
             }
         }
@@ -318,16 +334,28 @@ internal class CliHeadlessWakeGuard(
 
             // 等待 READY（最多 2500ms）并持续消费 stdout 防止缓冲区写满阻塞
             val ready = AtomicBoolean(false)
+            refreshRate60Active = false
+            refreshRate60Resolved = false
             val readyReaderJob = scope.launch(Dispatchers.IO) {
                 runCatching {
                     reader.use { br ->
                         while (true) {
                             val line = br.readLine() ?: break
                             val trimmed = line.trim()
-                            if (trimmed == "READY") {
-                                ready.set(true)
-                            } else if (trimmed.startsWith("FAIL")) {
-                                Timber.w("CliRootPowerHelper[out]: %s", trimmed)
+                            when {
+                                trimmed == "READY" -> ready.set(true)
+                                trimmed == "OK fps60" -> {
+                                    refreshRate60Active = true
+                                    refreshRate60Resolved = true
+                                }
+                                trimmed == "SKIP fps60" -> {
+                                    refreshRate60Active = false
+                                    refreshRate60Resolved = true
+                                }
+                                trimmed == "OK restore_rr" -> {
+                                    refreshRate60Active = false
+                                }
+                                trimmed.startsWith("FAIL") -> Timber.w("CliRootPowerHelper[out]: %s", trimmed)
                             }
                         }
                     }
@@ -376,8 +404,12 @@ internal class CliHeadlessWakeGuard(
         val proc = rootHelperProcess
         rootHelperWriter = null
         rootHelperProcess = null
+        refreshRate60Active = false
+        refreshRate60Resolved = false
         runCatching {
             writer?.apply {
+                write("restore_rr")
+                newLine()
                 write("quit")
                 newLine()
                 flush()
@@ -386,7 +418,8 @@ internal class CliHeadlessWakeGuard(
         }
         if (proc != null) {
             runCatching {
-                if (!proc.waitFor(400L, TimeUnit.MILLISECONDS)) {
+                // 给 restore_rr 充足时间还原系统刷新率后再做强制清理兜底
+                if (!proc.waitFor(2_000L, TimeUnit.MILLISECONDS)) {
                     proc.destroyForcibly()
                 }
             }
@@ -473,12 +506,19 @@ internal class CliHeadlessWakeGuard(
                     }
 
                     // ROOT 模式下保持 CliRootPowerHelper 存活（每 3.5s 续命 IPowerManager.userActivity(0)）
+                    val wasHelperAlive = isRootKeepAliveRunning()
                     val rootReady = if (canUseRootWakeFallback()) ensureRootHelperStartedLocked() else false
+                    if (rootReady && !wasHelperAlive && isKeyguardLocked()) {
+                        sendRootHelperCommandLocked("fps60")
+                    }
 
                     // 极端情况下若系统仍被外部睡回，无缝重醒并硬件关屏
                     if (!isScreenInteractive()) {
                         Timber.i("CliHeadlessWakeGuard: system fell asleep during managed run, re-waking with panel off")
-                        wakeAndPowerOffPanelLocked(rootHelperReady = rootReady)
+                        val rewoke = wakeAndPowerOffPanelLocked(rootHelperReady = rootReady)
+                        if (rootReady && rewoke.panelOff && isKeyguardLocked()) {
+                            sendRootHelperCommandLocked("fps60")
+                        }
                         lastRenewMs = SystemClock.elapsedRealtime()
                     } else {
                         val now = SystemClock.elapsedRealtime()
@@ -496,6 +536,22 @@ internal class CliHeadlessWakeGuard(
 
     private fun ensureStateObserverStarted() {
         if (!observing.compareAndSet(false, true)) return
+        // 启动自愈：若上次异常崩溃/断电遗留了 60Hz 刷新率备份，且当前未接管，自动还原用户原刷新率
+        scope.launch(Dispatchers.IO) {
+            if (!managedSession.get() && canUseRootWakeFallback()) {
+                val apkPath = runCatching { context.applicationInfo.sourceDir }.getOrNull().orEmpty()
+                if (apkPath.isNotBlank()) {
+                    val escapedApk = apkPath.replace("'", "'\\''")
+                    val className = CliRootPowerHelper::class.java.name
+                    val restoreCmd =
+                        "[ -f /data/local/tmp/maameow_cli_rr_backup.properties ] && CLASSPATH='$escapedApk' app_process /system/bin $className --restore-only || true"
+                    runCatching {
+                        val p = ProcessBuilder("su", "-c", restoreCmd).redirectErrorStream(true).start()
+                        if (!p.waitFor(4, TimeUnit.SECONDS)) p.destroyForcibly()
+                    }
+                }
+            }
+        }
         scope.launch {
             val service = compositionServiceProvider()
             var prevIdle = service.state.value.isIdle

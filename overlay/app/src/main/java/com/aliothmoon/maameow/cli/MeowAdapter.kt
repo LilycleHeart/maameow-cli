@@ -167,6 +167,7 @@ internal class MeowAdapter(
             put("keyguardLocked", headlessWakeGuard.isKeyguardLocked())
             put("headlessWakeManaged", headlessWakeGuard.isManaged())
             put("rootKeepAlive", headlessWakeGuard.isRootKeepAliveRunning())
+            put("refreshRate60Active", headlessWakeGuard.isRefreshRate60Active())
             put("rootDir", pathConfig.rootDir)
             put("installedClients", installedClients)
         }
@@ -192,6 +193,7 @@ internal class MeowAdapter(
             put("keyguardLocked", headlessWakeGuard.isKeyguardLocked())
             put("headlessWakeManaged", headlessWakeGuard.isManaged())
             put("rootKeepAlive", headlessWakeGuard.isRootKeepAliveRunning())
+            put("refreshRate60Active", headlessWakeGuard.isRefreshRate60Active())
             put("backgroundDisplayId", compositionService.backgroundDisplayId.value)
             put("backgroundDisplayPackage", compositionService.backgroundDisplayPackage.value ?: "")
             put("activeProfileId", activeId)
