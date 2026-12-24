@@ -185,8 +185,12 @@ def parse_asst_diagnostics(text: str) -> dict[str, Any]:
             if m:
                 failed_recognitions.append(m.group(1))
         if "[ERR]" in ln:
-            # MaaCore 在 support_unit_usage != Specific(2) 时每次初始化都会打这条无害日志，避免误判成功任务为失败
+            # 过滤 MaaCore 已知无害日志，避免把实际成功的任务误判为失败：
+            # 1) support_unit_usage != Specific(2) 时初始化必打
+            # 2) 新版连战流程探测旧版标记任务 FightSeries-OldMethodFlag
             if "set_specific_support_unit" in ln and "SupportUnitUsage::Specific" in ln:
+                continue
+            if "FightSeries-OldMethodFlag" in ln:
                 continue
             err_lines.append(ln[-220:])
         elif "[WRN]" in ln and "filenum_ctrl" not in ln:

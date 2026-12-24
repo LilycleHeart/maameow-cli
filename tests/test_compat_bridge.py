@@ -181,6 +181,8 @@ class CompatBridgeTest(unittest.TestCase):
             'TaskChainCompleted {"taskchain":"Custom"}\n'
             'TaskChainStart {"taskchain":"Copilot"}\n'
             '[ERR] set_specific_support_unit | Current support unit usage is not SupportUnitUsage::Specific\n'
+            '[ERR] Unknown task: FightSeries-OldMethodFlag\n'
+            '[ERR] Task FightSeries-OldMethodFlag not found\n'
             'No stage template available, using image-based OCR for UR-EX-8\n'
             'SubTaskStart {"details":{"task":"StageNavigationSlowlySwipeLeft"}}\n'
             'SubTaskStart {"details":{"task":"StageNavigationSlowlySwipeLeft"}}\n'
